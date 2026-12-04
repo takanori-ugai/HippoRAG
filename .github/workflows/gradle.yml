@@ -36,14 +36,8 @@ jobs:
         if: success() || failure() # always run even if the previous step fails
         with:
           report_paths: '**/build/test-results/test/TEST-*.xml'
-      - name: Generate dependency license report
-        id: license-report
+      - name: Show dependency licenses in job summary
         if: ${{ !cancelled() }}
-        run: ./gradlew --no-configuration-cache generateLicenseReport
-      - name: Upload dependency license report
-        if: ${{ !cancelled() && steps.license-report.outcome == 'success' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: dependency-license-report-jdk-${{ matrix.java_version }}
-          path: kotlin/build/reports/dependency-license/
-          if-no-files-found: error
+        run: |
+          ./gradlew --no-configuration-cache generateLicenseReport
+          cat build/reports/dependency-license/licenses.md >> "$GITHUB_STEP_SUMMARY"

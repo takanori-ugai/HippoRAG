@@ -1,3 +1,4 @@
+import com.github.jk1.license.render.InventoryMarkdownReportRenderer
 import io.gitlab.arturbosch.detekt.Detekt
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jlleitschuh.gradle.ktlint.reporter.ReporterType
@@ -11,6 +12,10 @@ plugins {
     id("org.jlleitschuh.gradle.ktlint") version "14.2.0"
     id("io.gitlab.arturbosch.detekt") version "1.23.8"
     id("com.github.jk1.dependency-license-report") version "3.1.6"
+}
+
+licenseReport {
+    renderers = arrayOf(InventoryMarkdownReportRenderer("licenses.md"))
 }
 
 java {
