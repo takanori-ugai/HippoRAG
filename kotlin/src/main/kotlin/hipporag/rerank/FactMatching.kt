@@ -2,7 +2,8 @@ package hipporag.rerank
 
 import kotlinx.serialization.json.JsonPrimitive
 
-private val pythonTokens = Regex(""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|#[^\r\n]*|[()]|,(?=\s*[\]})])""")
+private val pythonTokens =
+    Regex("""[rR]?(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|#[^\r\n]*|[()]|,(?=(?:\s|#[^\r\n]*+)*[\]})])""")
 private val escapes = Regex("""\\(?:x[\da-fA-F]{2}|u[\da-fA-F]{4}|U[\da-fA-F]{8}|[0-7]{1,3}|.)""")
 
 /** Converts Python-style strings, including adjacent literals, in DSPy's fact output. */
@@ -24,13 +25,15 @@ internal fun pythonFactJson(input: String): String =
                 append(gap)
             }
             when (token.value.first()) {
-                '"', '\'' -> {
+                '"', '\'', 'r', 'R' -> {
                     val strings = adjacent ?: StringBuilder().also { adjacent = it }
-                    strings.append(decodeLiteral(token.value))
+                    val literal = token.value
+                    val raw = literal.first().equals('r', ignoreCase = true)
+                    strings.append(if (raw) literal.substring(2, literal.lastIndex) else decodeLiteral(literal))
                 }
 
                 '#' -> {
-                    Unit
+                    continue
                 }
 
                 else -> {

@@ -23,6 +23,24 @@ class SimpleGraph(
     private val edges = mutableListOf<Edge>()
     private val nameToIndex = mutableMapOf<String, Int>()
 
+    internal var hasLegacyEdges: Boolean = false
+        private set
+
+    internal fun clearLegacyEdges() {
+        check(hasLegacyEdges)
+        edges.clear()
+        hasLegacyEdges = false
+    }
+
+    internal fun replaceSynonymyEdges(weights: Map<Pair<String, String>, Double>) {
+        val synonyms =
+            weights.map { (pair, weight) ->
+                Edge(nameToIndex.getValue(pair.first), nameToIndex.getValue(pair.second), weight, synonym = true)
+            }
+        edges.removeAll { it.synonym }
+        edges.addAll(synonyms)
+    }
+
     /** Returns the number of vertices. */
     fun vcount(): Int = vertices.size
 
@@ -101,7 +119,7 @@ class SimpleGraph(
                 } else if (sourceName in removeSet || targetName in removeSet) {
                     null
                 } else {
-                    Triple(sourceName, targetName, edge.weight)
+                    Triple(sourceName, targetName, edge)
                 }
             }
 
@@ -115,11 +133,11 @@ class SimpleGraph(
             }
         }
 
-        for ((sourceName, targetName, weight) in survivingEdges) {
+        for ((sourceName, targetName, edge) in survivingEdges) {
             val sourceIdx = nameToIndex[sourceName]
             val targetIdx = nameToIndex[targetName]
             if (sourceIdx != null && targetIdx != null) {
-                edges.add(Edge(sourceIdx, targetIdx, weight))
+                edges.add(edge.copy(source = sourceIdx, target = targetIdx))
             }
         }
     }
@@ -174,7 +192,8 @@ class SimpleGraph(
         val solution = DoubleArray(n)
         val tolerance = 1e-13
         val maxIterations = 5_000
-        system.solve(resetProb, solution, system.Jacobi(), tolerance, 1, maxIterations)
+        // Smile BiCG keeps iterating after a non-finite residual. Bound this first attempt.
+        system.solve(resetProb, solution, system.Jacobi(), tolerance, 1, 100)
         if (!satisfiesPageRankSystem(system, resetProb, solution)) {
             // BiCG can break down on a nonsymmetric system. Apply A^T A implicitly to keep it sparse.
             val transposeReset = system.tv(resetProb)
@@ -200,7 +219,10 @@ class SimpleGraph(
         val transitions = Array(n) { sortedMapOf<Int, Double>() }
         for (edge in edges) {
             val weight = edge.weight
-            require(weight.isFinite() && weight >= 0.0) { "PageRank edge weights must be finite and nonnegative" }
+            require(weight.isFinite() && weight >= 0.0) {
+                "Invalid PageRank edge weight $weight at edge ${edge.source} -> ${edge.target}. " +
+                    "Rebuild the graph by running indexing again with the indexed corpus."
+            }
             if (weight == 0.0) continue
             transitions[edge.source].merge(edge.target, weight, Double::plus)
             if (!directed) transitions[edge.target].merge(edge.source, weight, Double::plus)
@@ -248,7 +270,8 @@ class SimpleGraph(
             GraphData(
                 directed = directed,
                 vertices = vertices.map { it.toMap() },
-                edges = edges.map { EdgeData(it.source, it.target, it.weight) },
+                edges = edges.map { EdgeData(it.source, it.target, it.weight, it.synonym) },
+                separatesSynonymEdges = !hasLegacyEdges,
             )
         val json = jsonWithDefaults { prettyPrint = false }
         file.writeText(json.encodeToString(GraphData.serializer(), data))
@@ -262,7 +285,7 @@ class SimpleGraph(
             val json = jsonWithDefaults { ignoreUnknownKeys = true }
             val data = json.decodeFromString(GraphData.serializer(), file.readText())
             val graph = SimpleGraph(data.directed)
-            val attributes = mutableMapOf<String, MutableList<Any>>()
+            graph.hasLegacyEdges = !data.separatesSynonymEdges
             if (data.vertices.isNotEmpty()) {
                 for (vertex in data.vertices) {
                     val attr = vertex.toMutableMap()
@@ -282,7 +305,7 @@ class SimpleGraph(
                     if (edge.source in 0 until graph.vertices.size &&
                         edge.target in 0 until graph.vertices.size
                     ) {
-                        graph.edges.add(Edge(edge.source, edge.target, edge.weight))
+                        graph.edges.add(Edge(edge.source, edge.target, edge.weight, edge.synonym))
                     }
                 }
             }
@@ -294,6 +317,7 @@ class SimpleGraph(
         val source: Int,
         val target: Int,
         val weight: Double,
+        val synonym: Boolean = false,
     )
 }
 
@@ -309,6 +333,7 @@ data class GraphData(
     val directed: Boolean,
     val vertices: List<Map<String, @Contextual Any>>,
     val edges: List<EdgeData>,
+    val separatesSynonymEdges: Boolean = false,
 )
 
 /**
@@ -323,4 +348,5 @@ data class EdgeData(
     val source: Int,
     val target: Int,
     val weight: Double,
+    val synonym: Boolean = false,
 )

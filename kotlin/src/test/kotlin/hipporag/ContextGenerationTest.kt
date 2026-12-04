@@ -15,10 +15,13 @@ import io.mockk.mockk
 import io.mockk.mockkStatic
 import io.mockk.verify
 import kotlinx.serialization.json.JsonPrimitive
+import java.io.File
 import java.nio.file.Path
 import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 
 class ContextGenerationTest {
@@ -63,6 +66,42 @@ class ContextGenerationTest {
             assertNull(buildMusiqueConfig(parsed).maxNewTokens)
             file.writeText("""{"max_new_tokens":384}""")
             assertEquals(384, buildMusiqueConfig(parsed).maxNewTokens)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun sharedMusiqueKeepsDatasetStorageUnlessTheDirectoryIsExplicit() {
+        val directory = createTempDirectory(Path.of(".")).toFile()
+        try {
+            val file = directory.resolve("config.json")
+            val args = arrayOf("--config", file.path)
+            file.writeText("""{"qa_top_k":2}""")
+            for (dataset in listOf("a", "b")) {
+                val parsed = MusiqueArgs.parse(args + arrayOf("--input", "$dataset.json"))
+                assertEquals(File("outputs", dataset).path, buildMusiqueConfig(parsed, sharedCorpus = true).saveDir)
+            }
+
+            file.writeText("""{"save_dir":"outputs"}""")
+            val parsed = MusiqueArgs.parse(args + arrayOf("--input", "a.json"))
+            assertEquals("outputs", buildMusiqueConfig(parsed, sharedCorpus = true).saveDir)
+            assertEquals("custom", buildMusiqueConfig(parsed.copy(saveDir = "custom"), sharedCorpus = true).saveDir)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun musiqueReadersRejectMalformedAnswersDuringInputLoading() {
+        val directory = createTempDirectory(Path.of(".")).toFile()
+        try {
+            val invalid = """{"id":"bad","paragraphs":[],"question":"Q?","answer":null}"""
+            for ((extension, input) in mapOf("json" to "[$invalid]", "jsonl" to invalid)) {
+                val file = directory.resolve("sample.$extension").apply { writeText(input) }
+                val error = assertFailsWith<IllegalArgumentException> { readMusiqueSamples(file.path, limit = null) }
+                assertContains(error.message.orEmpty(), "sample bad")
+            }
         } finally {
             directory.deleteRecursively()
         }

@@ -2,8 +2,9 @@ package hipporag
 
 import hipporag.config.BaseConfig
 import hipporag.utils.RagQaResult
+import hipporag.utils.applyConfigOverrides
 import hipporag.utils.jsonWithDefaults
-import hipporag.utils.loadConfigFromJson
+import hipporag.utils.readConfigOverrides
 import hipporag.utils.stringToBool
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
@@ -11,6 +12,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNames
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import java.io.File
 import kotlin.system.exitProcess
@@ -23,12 +25,13 @@ internal fun readMusiqueSamples(
     val file = resolveMusiqueFile(path, "input")
     if (file.extension.equals("json", ignoreCase = true)) {
         val samples = json.decodeFromString<List<MusiqueSample>>(file.readText())
+        samples.forEach { it.goldAnswers() }
         return if (limit == null) samples else samples.take(limit)
     }
     return file.useLines { lines ->
         val records = lines.filter { it.isNotBlank() }
         val capped = if (limit == null) records else records.take(limit)
-        capped.map { line -> json.decodeFromString<MusiqueSample>(line) }.toList()
+        capped.map { line -> json.decodeFromString<MusiqueSample>(line).also { it.goldAnswers() } }.toList()
     }
 }
 
@@ -40,14 +43,7 @@ internal fun runSharedMusiqueIfRequested(
     val corpusFile = resolveMusiqueFile(corpusPath, "corpus")
     val json = jsonWithDefaults { ignoreUnknownKeys = true }
     val corpus = json.decodeFromString<List<MusiqueCorpusEntry>>(corpusFile.readText())
-    val config = buildMusiqueConfig(parsed)
-    if (config.dataset.isBlank()) {
-        val input = File(parsed.inputPath)
-        config.dataset = if (input.extension.equals("json", ignoreCase = true)) input.nameWithoutExtension else "musique"
-    }
-    if (parsed.saveDir == null && parsed.configPath == null) {
-        config.saveDir = File(config.saveDir, config.dataset).path
-    }
+    val config = buildMusiqueConfig(parsed, sharedCorpus = true)
     val result = evaluateSharedMusique(config, corpus.map { "${it.title}\n${it.text}" }, samples)
 
     for (solution in result.solutions) {
@@ -90,12 +86,21 @@ private data class MusiqueCorpusEntry(
 internal fun buildMusiqueConfig(
     parsed: MusiqueArgs,
     sampleId: String? = null,
+    sharedCorpus: Boolean = false,
 ): BaseConfig {
-    val defaults = if (sampleId == null) BaseConfig(maxNewTokens = null) else BaseConfig()
-    val config =
-        parsed.configPath
-            ?.let { loadConfigFromJson(resolveMusiqueFile(it, "config").path, defaults) }
-            ?: defaults
+    val config = if (sampleId == null) BaseConfig(maxNewTokens = null) else BaseConfig()
+    val overrides = parsed.configPath?.let { readConfigOverrides(resolveMusiqueFile(it, "config").path) }
+    overrides?.let { applyConfigOverrides(config, it) }
+    if (sharedCorpus) {
+        if (config.dataset.isBlank()) {
+            val input = File(parsed.inputPath)
+            config.dataset = if (input.extension.equals("json", ignoreCase = true)) input.nameWithoutExtension else "musique"
+        }
+        val hasSaveDir = listOf("saveDir", "save_dir").any { key -> overrides?.get(key)?.let { it != JsonNull } == true }
+        if (parsed.saveDir == null && !hasSaveDir) {
+            config.saveDir = File(config.saveDir, config.dataset).path
+        }
+    }
     parsed.saveDir?.let { base ->
         config.saveDir =
             if (sampleId == null) {

@@ -216,12 +216,18 @@ class RetrievalParityTest {
             mockkStatic(::getEmbeddingModel, ::getLlm) {
                 every { getEmbeddingModel() } returns factory
                 every { getLlm(any()) } returns llm
-                val config = BaseConfig(saveDir = directory.path, synonymyEdgeSimThreshold = 1.1)
+                val config = BaseConfig(saveDir = directory.path, synonymyEdgeSimThreshold = 0.8)
                 val documents = listOf("first passage", "second passage")
                 val full = HippoRag(config.copy(saveDir = File(directory, "full").path))
                 full.index(documents)
                 val incremental = HippoRag(config.copy(saveDir = File(directory, "incremental").path))
                 incremental.index(documents.take(1))
+                val firstDpr = incremental.retrieveDpr(listOf("question")).first
+                val repeatedDpr = incremental.retrieveDpr(listOf("question")).first
+                assertEquals(firstDpr.single().docs, repeatedDpr.single().docs)
+                verify(exactly = 1) { model.batchEncode(listOf("question"), getQueryInstruction("query_to_passage"), any()) }
+                verify(exactly = 0) { model.batchEncode(listOf("question"), getQueryInstruction("query_to_fact"), any()) }
+
                 incremental.retrieve(listOf("question"))
                 incremental.index(documents.drop(1))
                 val reopened = HippoRag(incremental.globalConfig)

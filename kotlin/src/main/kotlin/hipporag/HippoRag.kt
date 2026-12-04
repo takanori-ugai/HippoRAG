@@ -153,8 +153,8 @@ class HippoRag(
     private var nodeToNodeStats: MutableMap<Pair<String, String>, Double> = mutableMapOf()
 
     // Retrieval caches
-    private var queryToEmbedding: MutableMap<String, MutableMap<String, DoubleArray>> =
-        mutableMapOf("triple" to mutableMapOf(), "passage" to mutableMapOf())
+    private val factQueryEmbeddings = mutableMapOf<String, DoubleArray>()
+    private val passageQueryEmbeddings = mutableMapOf<String, DoubleArray>()
 
     private var entityNodeKeys: List<String> = emptyList()
     private var passageNodeKeys: List<String> = emptyList()
@@ -290,13 +290,16 @@ class HippoRag(
 
         nodeToNodeStats = mutableMapOf()
 
-        addFactEdges(chunkIds, chunkTriples)
-        val numNewChunks = addPassageEdges(chunkIds, chunkTripleEntities)
+        val rebuildEdges = graph.hasLegacyEdges
+        val existingNodes = if (rebuildEdges) emptySet() else graph.vertexNames().toSet()
+        addFactEdges(chunkIds, chunkTriples, existingNodes)
+        val numNewChunks = addPassageEdges(chunkIds, chunkTripleEntities, existingNodes)
 
         if (numNewChunks > 0) {
             logger.info { "Found $numNewChunks new chunks to save into graph." }
-            addSynonymyEdges()
-            augmentGraph()
+            val synonyms = computeSynonymyEdges()
+            if (rebuildEdges) graph.clearLegacyEdges()
+            augmentGraph(synonyms)
             saveIgraph()
             readyToRetrieve = false
         }
@@ -633,8 +636,8 @@ class HippoRag(
     private fun addFactEdges(
         chunkIds: List<String>,
         chunkTriples: List<List<List<String>>>,
+        currentGraphNodes: Set<String>,
     ) {
-        val currentGraphNodes = graph.vertexNames().toSet()
         logger.info { "Adding OpenIE triples to graph." }
 
         for ((chunkKey, triples) in chunkIds.zip(chunkTriples)) {
@@ -654,8 +657,8 @@ class HippoRag(
     private fun addPassageEdges(
         chunkIds: List<String>,
         chunkTripleEntities: List<List<String>>,
+        currentGraphNodes: Set<String>,
     ): Int {
-        val currentGraphNodes = graph.vertexNames().toSet()
         var numNewChunks = 0
 
         logger.info { "Connecting passage nodes to phrase nodes." }
@@ -673,7 +676,9 @@ class HippoRag(
         return numNewChunks
     }
 
-    private fun addSynonymyEdges() {
+    private fun computeSynonymyEdges(): Map<Pair<String, String>, Double> {
+        val synonyms = mutableMapOf<Pair<String, String>, Double>()
+        val minScore = maxOf(0.0, globalConfig.synonymyEdgeSimThreshold)
         logger.info { "Expanding graph with synonymy edges" }
 
         val entityIdToRow = entityEmbeddingStore.getAllIdToRows()
@@ -702,16 +707,18 @@ class HippoRag(
                 var numNns = 0
 
                 for ((nn, score) in nns.zip(scores)) {
-                    if (score < globalConfig.synonymyEdgeSimThreshold || numNns > 100) break
+                    if (score < minScore || numNns > 100) break
+                    if (!score.isFinite()) continue
                     val nnPhrase = entityIdToRow.getValue(nn).content
 
                     if (nn != nodeKey && nnPhrase.isNotEmpty()) {
-                        nodeToNodeStats[nodeKey to nn] = score
+                        synonyms[nodeKey to nn] = score
                         numNns += 1
                     }
                 }
             }
         }
+        return synonyms
     }
 
     private fun loadExistingOpenie(chunkKeys: List<String>): Pair<MutableList<OpenieDoc>, Set<String>> {
@@ -797,23 +804,14 @@ class HippoRag(
         } else {
             docKeys = chunkEmbeddingStore.getAllIds()
             val docEmbeddings = chunkEmbeddingStore.getEmbeddings(docKeys)
-            val uniqueQueries = queries.distinct()
-            val queryEmbeddings =
-                if (docKeys.isEmpty() || uniqueQueries.isEmpty()) {
-                    emptyMap()
-                } else {
-                    val embeddings =
-                        embeddingModel.batchEncode(
-                            uniqueQueries,
-                            instruction = getQueryInstruction("query_to_passage"),
-                            norm = globalConfig.embeddingReturnAsNormalized,
-                        )
-                    check(embeddings.size == uniqueQueries.size) { "Expected an embedding for each DPR query" }
-                    uniqueQueries.zip(embeddings.toList()).toMap()
-                }
+            if (docKeys.isNotEmpty()) cachePassageQueryEmbeddings(queries)
             retrieveQuery = { query ->
-                val embedding = queryEmbeddings[query]
-                if (embedding == null) emptyList<Int>() to DoubleArray(0) else rankPassages(docEmbeddings, embedding)
+                val embedding = passageQueryEmbeddings[query]
+                if (docEmbeddings.isEmpty() || embedding == null) {
+                    emptyList<Int>() to DoubleArray(0)
+                } else {
+                    rankPassages(docEmbeddings, embedding)
+                }
             }
         }
 
@@ -887,12 +885,13 @@ class HippoRag(
         }
     }
 
-    private fun augmentGraph() {
+    private fun augmentGraph(synonyms: Map<Pair<String, String>, Double>) {
         addNewNodes()
         addNewEdges()
+        graph.replaceSynonymyEdges(synonyms)
 
         logger.info { "Graph construction completed!" }
-        logger.info { getGraphInfo().toString() }
+        logger.info { getGraphInfo(synonyms.size).toString() }
     }
 
     private fun addNewNodes() {
@@ -959,7 +958,7 @@ class HippoRag(
         logger.info { "Saving graph completed!" }
     }
 
-    private fun getGraphInfo(): Map<String, Int> {
+    private fun getGraphInfo(synonymCount: Int): Map<String, Int> {
         val graphInfo = mutableMapOf<String, Int>()
 
         val phraseNodesKeys = entityEmbeddingStore.getAllIds()
@@ -979,10 +978,9 @@ class HippoRag(
             }
         graphInfo["num_triples_with_passage_node"] = numTriplesWithPassageNode
 
-        graphInfo["num_synonymy_triples"] = nodeToNodeStats.size -
-            graphInfo.getValue("num_extracted_triples") - numTriplesWithPassageNode
+        graphInfo["num_synonymy_triples"] = synonymCount
 
-        graphInfo["num_total_triples"] = nodeToNodeStats.size
+        graphInfo["num_total_triples"] = graph.ecount()
 
         return graphInfo
     }
@@ -990,8 +988,6 @@ class HippoRag(
     private fun prepareRetrievalObjects() {
         logger.info { "Preparing for fast retrieval." }
         logger.info { "Loading keys." }
-
-        queryToEmbedding = mutableMapOf("triple" to mutableMapOf(), "passage" to mutableMapOf())
 
         entityNodeKeys = entityEmbeddingStore.getAllIds()
         passageNodeKeys = chunkEmbeddingStore.getAllIds()
@@ -1074,42 +1070,32 @@ class HippoRag(
 
     @JvmName("getQueryEmbeddingsFromStrings")
     private fun getQueryEmbeddings(queries: List<String>) {
-        val allQueryStrings =
-            queries.filter {
-                !queryToEmbedding.getValue("triple").containsKey(it) ||
-                    !queryToEmbedding.getValue("passage").containsKey(it)
-            }
+        cacheQueryEmbeddings(queries, factQueryEmbeddings, "query_to_fact")
+        cachePassageQueryEmbeddings(queries)
+    }
 
-        if (allQueryStrings.isNotEmpty()) {
-            logger.info { "Encoding ${allQueryStrings.size} queries for query_to_fact." }
-            val queryEmbeddingsForTriple =
-                embeddingModel?.batchEncode(
-                    allQueryStrings,
-                    instruction = getQueryInstruction("query_to_fact"),
-                    norm = globalConfig.embeddingReturnAsNormalized,
-                ) ?: run {
-                    logger.warn { "Embedding model is null; cannot encode queries. Retrieval will fail." }
-                    emptyArray()
-                }
+    private fun cachePassageQueryEmbeddings(queries: List<String>) {
+        cacheQueryEmbeddings(queries, passageQueryEmbeddings, "query_to_passage")
+    }
 
-            for ((query, embedding) in allQueryStrings.zip(queryEmbeddingsForTriple)) {
-                queryToEmbedding.getValue("triple")[query] = embedding
-            }
-
-            logger.info { "Encoding ${allQueryStrings.size} queries for query_to_passage." }
-            val queryEmbeddingsForPassage =
-                embeddingModel?.batchEncode(
-                    allQueryStrings,
-                    instruction = getQueryInstruction("query_to_passage"),
-                    norm = globalConfig.embeddingReturnAsNormalized,
-                ) ?: run {
-                    logger.warn { "Embedding model is null; cannot encode queries. Retrieval will fail." }
-                    emptyArray()
-                }
-
-            for ((query, embedding) in allQueryStrings.zip(queryEmbeddingsForPassage)) {
-                queryToEmbedding.getValue("passage")[query] = embedding
-            }
+    private fun cacheQueryEmbeddings(
+        queries: List<String>,
+        cache: MutableMap<String, DoubleArray>,
+        task: String,
+    ) {
+        val missing = queries.distinct().filterNot(cache::containsKey)
+        if (missing.isEmpty()) return
+        val model = checkNotNull(embeddingModel)
+        logger.info { "Encoding ${missing.size} queries for $task." }
+        val embeddings =
+            model.batchEncode(
+                missing,
+                instruction = getQueryInstruction(task),
+                norm = globalConfig.embeddingReturnAsNormalized,
+            )
+        check(embeddings.size == missing.size) { "Expected an embedding for each $task query" }
+        for ((query, embedding) in missing.zip(embeddings)) {
+            cache[query] = embedding
         }
     }
 
@@ -1119,7 +1105,7 @@ class HippoRag(
 
     private fun getFactScores(query: String): DoubleArray {
         val queryEmbedding =
-            queryToEmbedding.getValue("triple")[query]
+            factQueryEmbeddings[query]
                 ?: embeddingModel
                     ?.batchEncode(
                         listOf(query),
@@ -1147,7 +1133,7 @@ class HippoRag(
 
     private fun densePassageRetrieval(query: String): Pair<List<Int>, DoubleArray> {
         val queryEmbedding =
-            queryToEmbedding.getValue("passage")[query]
+            passageQueryEmbeddings[query]
                 ?: embeddingModel
                     ?.batchEncode(
                         listOf(query),
@@ -1329,8 +1315,8 @@ class HippoRag(
             )
         }
 
-        val filter = rerankFilter
         return runCatching {
+            val filter = rerankFilter
             val candidateFactIndices =
                 if (queryFactScores.size <= linkTopK) {
                     argsortDesc(queryFactScores)

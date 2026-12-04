@@ -22,14 +22,12 @@ internal fun loadConfigFromJson(
     path: String,
     config: BaseConfig,
 ): BaseConfig {
-    val text = File(path).readText()
-    val json = jsonWithDefaults { ignoreUnknownKeys = true }
-    val element = json.parseToJsonElement(text)
-    if (element is JsonObject) {
-        applyConfigOverrides(config, element)
-    }
+    readConfigOverrides(path)?.let { applyConfigOverrides(config, it) }
     return config
 }
+
+internal fun readConfigOverrides(path: String): JsonObject? =
+    jsonWithDefaults { ignoreUnknownKeys = true }.parseToJsonElement(File(path).readText()) as? JsonObject
 
 /**
  * Applies JSON override values to an existing [config].

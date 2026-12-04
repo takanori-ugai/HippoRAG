@@ -55,8 +55,8 @@ class DSPyFilterTest {
                 lenAfterRerank = 2,
             )
 
-        assertTrue(facts.size <= 2)
-        assertTrue(indices.size <= 2)
+        assertEquals(listOf(0, 1), indices)
+        assertEquals(candidateFacts.take(2), facts)
     }
 
     @Test
@@ -116,8 +116,8 @@ class DSPyFilterTest {
                 lenAfterRerank = 1,
             )
 
-        assertTrue(indices.size <= 1)
-        assertTrue(facts.size <= 1)
+        assertEquals(listOf(0), indices)
+        assertEquals(candidateFacts.take(1), facts)
     }
 
     @Test
@@ -228,6 +228,25 @@ class DSPyFilterTest {
 
         assertEquals(listOf(5, 5, 7), indices)
         assertEquals(listOf(candidates[0], candidates[0], candidates[2]), facts)
+    }
+
+    @Test
+    fun reranksRawStringsAndTrailingCommasBeforeComments() {
+        val model = mockk<BaseLLM>()
+        val response =
+            """
+            {'fact': [(r'C:\tmp', 'is', 'folder', # closing ) inside the comment
+            ), # closing ] inside the comment
+            ], # closing } inside the comment
+            }
+            """.trimIndent()
+        every { model.infer(any(), 512) } returns LlmResult(factResponse(response), emptyMap())
+        val rawFact = listOf("C:\\tmp", "is", "folder")
+        val escapedFact = listOf("C:\tmp", "is", "folder")
+
+        val (indices, facts) = DSPyFilter(model).rerank("Q", listOf(rawFact, escapedFact), listOf(3, 4), 1)
+        assertEquals(listOf(3), indices)
+        assertEquals(listOf(rawFact), facts)
     }
 
     @Test
@@ -343,10 +362,8 @@ class DSPyFilterTest {
                 lenAfterRerank = 2,
             )
 
-        assertTrue(facts.isNotEmpty())
-        if (facts.size >= 2) {
-            assertTrue(facts[0] == listOf("C", "knows", "D") || facts[0] == listOf("A", "relates", "B"))
-        }
+        assertEquals(listOf(1, 0), indices)
+        assertEquals(candidateFacts.reversed(), facts)
     }
 }
 
