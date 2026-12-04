@@ -83,8 +83,8 @@ class DSPyFilterTest {
                 lenAfterRerank = 2,
             )
 
-        assertEquals(candidateIndices.take(2), indices)
-        assertEquals(candidateFacts.take(2), facts)
+        assertTrue(indices.isEmpty())
+        assertTrue(facts.isEmpty())
     }
 
     @Test
@@ -140,8 +140,8 @@ class DSPyFilterTest {
                 lenAfterRerank = 2,
             )
 
-        assertEquals(candidateIndices.take(2), indices)
-        assertEquals(candidateFacts.take(2), facts)
+        assertTrue(indices.isEmpty())
+        assertTrue(facts.isEmpty())
         assertTrue(metadata.containsKey("error"))
     }
 
@@ -257,8 +257,8 @@ class DSPyFilterTest {
                 lenAfterRerank = 2,
             )
 
-        assertEquals(candidateIndices.take(2), indices)
-        assertEquals(candidateFacts.take(2), facts)
+        assertTrue(indices.isEmpty())
+        assertTrue(facts.isEmpty())
     }
 
     @Test

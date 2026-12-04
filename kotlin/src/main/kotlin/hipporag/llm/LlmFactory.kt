@@ -1,10 +1,12 @@
 package hipporag.llm
 
 import dev.langchain4j.model.azure.AzureOpenAiChatModel
+import dev.langchain4j.model.chat.request.ResponseFormat
 import dev.langchain4j.model.ollama.OllamaChatModel
 import dev.langchain4j.model.openai.OpenAiChatModel
 import hipporag.config.BaseConfig
 import io.github.oshai.kotlinlogging.KotlinLogging
+import java.io.File
 
 private val logger = KotlinLogging.logger {}
 
@@ -15,6 +17,19 @@ fun getLlm(globalConfig: BaseConfig): BaseLLM {
     val provider = globalConfig.llmProvider?.lowercase()
     val modelName = globalConfig.llmName
     val temperature = globalConfig.temperature
+    val choices = globalConfig.numGenChoices
+    require(choices >= 1) { "numGenChoices must be at least 1" }
+    require(globalConfig.maxRetryAttempts >= 1) { "maxRetryAttempts must be at least 1" }
+    val structuredFormat =
+        when (globalConfig.responseFormat?.get("type")) {
+            null -> null
+            "text" -> ResponseFormat.TEXT
+            "json_object" -> ResponseFormat.JSON
+            else -> error("responseFormat.type must be text or json_object")
+        }
+    val backend: String
+    val endpoint: String?
+    val deployment: String
 
     val unsupportedProviders =
         setOf(
@@ -40,52 +55,92 @@ fun getLlm(globalConfig: BaseConfig): BaseLLM {
         logger.warn { "Unknown LLM provider '$provider'. Falling back to OpenAI-compatible settings." }
     }
 
-    val model =
+    val delegate =
         when {
             globalConfig.azureEndpoint != null -> {
                 val apiKey =
                     globalConfig.azureApiKey ?: System.getenv("AZURE_OPENAI_API_KEY")
                         ?: error("Azure OpenAI API key not configured. Set azureApiKey in config or AZURE_OPENAI_API_KEY env var.")
-                val deployment = globalConfig.azureDeploymentName ?: modelName
-                AzureOpenAiChatModel
-                    .builder()
-                    .apiKey(apiKey)
-                    .endpoint(globalConfig.azureEndpoint)
-                    .deploymentName(deployment)
-                    .temperature(temperature)
-                    .build()
+                backend = "azure"
+                endpoint = globalConfig.azureEndpoint
+                deployment = globalConfig.azureDeploymentName ?: modelName
+                if (choices > 1) {
+                    AzureMultiChoiceLLM(globalConfig, checkNotNull(endpoint), deployment, apiKey, structuredFormat)
+                } else {
+                    val model =
+                        AzureOpenAiChatModel
+                            .builder()
+                            .apiKey(apiKey)
+                            .endpoint(endpoint)
+                            .deploymentName(deployment)
+                            .temperature(temperature)
+                            .seed(globalConfig.seed?.toLong())
+                            .maxTokens(globalConfig.maxNewTokens)
+                            .maxRetries(0)
+                            .build()
+                    LangChainChatLLM(model, structuredFormat)
+                }
             }
 
             provider == "ollama" || (globalConfig.llmBaseUrl?.contains("ollama") == true) -> {
-                val baseUrl = globalConfig.ollamaBaseUrl ?: globalConfig.llmBaseUrl ?: "http://localhost:11434"
-                val ollamaModel = globalConfig.ollamaModelName ?: modelName
-                OllamaChatModel
-                    .builder()
-                    .baseUrl(baseUrl)
-                    .modelName(ollamaModel)
-                    .temperature(temperature)
-                    .build()
+                require(choices == 1) { "Ollama chat supports numGenChoices=1" }
+                backend = "ollama"
+                endpoint = globalConfig.ollamaBaseUrl ?: globalConfig.llmBaseUrl ?: "http://localhost:11434"
+                deployment = globalConfig.ollamaModelName ?: modelName
+                val model =
+                    OllamaChatModel
+                        .builder()
+                        .baseUrl(endpoint)
+                        .modelName(deployment)
+                        .temperature(temperature)
+                        .seed(globalConfig.seed)
+                        .numPredict(globalConfig.maxNewTokens)
+                        .maxRetries(0)
+                        .build()
+                LangChainChatLLM(model, structuredFormat)
             }
 
             else -> {
+                backend = "openai"
+                endpoint = globalConfig.llmBaseUrl
+                deployment = modelName
                 val apiKey =
                     globalConfig.openAiApiKey ?: System.getenv("OPENAI_API_KEY")
                         ?: error("OpenAI API key not configured. Set openAiApiKey in config or OPENAI_API_KEY env var.")
-                val builder =
-                    OpenAiChatModel
-                        .builder()
-                        .apiKey(apiKey)
-                        .modelName(modelName)
-                        .temperature(temperature)
-                if (globalConfig.llmBaseUrl != null) {
-                    builder.baseUrl(globalConfig.llmBaseUrl)
+                if (choices > 1) {
+                    OpenAiMultiChoiceLLM(globalConfig, apiKey, structuredFormat)
+                } else {
+                    val model =
+                        OpenAiChatModel
+                            .builder()
+                            .apiKey(apiKey)
+                            .modelName(modelName)
+                            .temperature(temperature)
+                            .seed(globalConfig.seed)
+                            .maxRetries(0)
+                            .apply {
+                                endpoint?.let { baseUrl(it) }
+                                globalConfig.maxNewTokens?.let { maxTokens(it) }
+                            }.build()
+                    LangChainChatLLM(model, structuredFormat)
                 }
-                if (globalConfig.maxNewTokens != null) {
-                    builder.maxTokens(globalConfig.maxNewTokens)
-                }
-                builder.build()
             }
         }
 
-    return LangChainChatLLM(model)
+    return CachedLLM(
+        delegate = delegate,
+        cacheFile = File(globalConfig.saveDir, "llm_cache/responses.sqlite"),
+        requestSettings =
+            mapOf(
+                "provider" to backend,
+                "endpoint" to endpoint.orEmpty(),
+                "model" to deployment,
+                "temperature" to temperature.toString(),
+                "seed" to globalConfig.seed.toString(),
+                "maxTokens" to globalConfig.maxNewTokens.toString(),
+                "choices" to choices.toString(),
+                "structuredFormat" to globalConfig.responseFormat?.get("type").orEmpty(),
+            ),
+        maxAttempts = globalConfig.maxRetryAttempts,
+    )
 }

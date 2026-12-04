@@ -33,7 +33,7 @@ fun retrieveKnn(
         val neighborIds = mutableListOf<String>()
         val neighborScores = mutableListOf<Double>()
 
-        for (neighbor in neighbors) {
+        for (neighbor in neighbors.sortedBy { it.distance() }) {
             val keyId = neighbor.value()
             val distance = neighbor.distance()
             val similarity = 1.0 - (distance * distance) / 2.0

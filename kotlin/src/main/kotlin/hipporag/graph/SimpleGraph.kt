@@ -126,10 +126,12 @@ class SimpleGraph(
      *
      * @param reset per-vertex reset probabilities (unnormalized).
      * @param damping damping factor.
+     * @param directed whether to follow edge direction during this calculation.
      */
     fun personalizedPageRank(
         reset: DoubleArray,
         damping: Double,
+        directed: Boolean = this.directed,
     ): DoubleArray {
         val n = vertices.size
         if (n == 0) return DoubleArray(0)

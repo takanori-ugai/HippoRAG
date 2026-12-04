@@ -2,6 +2,7 @@ package hipporag.utils
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.serialization.json.Json
 import kotlin.math.min
 import kotlin.random.Random
 
@@ -72,87 +73,50 @@ fun safeUnicodeDecode(content: String): String {
 fun safeUnicodeDecode(content: ByteArray): String = safeUnicodeDecode(content.toString(Charsets.UTF_8))
 
 /**
- * Attempts to repair truncated JSON by closing unbalanced brackets.
+ * Closes truncated JSON at the last boundary that preserves complete values.
  */
 fun fixBrokenGeneratedJson(jsonStr: String): String {
-    data class UnclosedResult(
-        val stack: List<Char>,
-        val insideString: Boolean,
-    )
-
-    fun findUnclosed(input: String): UnclosedResult {
-        val unclosed = mutableListOf<Char>()
-        var insideString = false
-        var escapeNext = false
-        for (char in input) {
-            if (insideString) {
-                when {
-                    escapeNext -> escapeNext = false
-                    char == '\\' -> escapeNext = true
-                    char == '"' -> insideString = false
-                }
-            } else {
-                when (char) {
-                    '"' -> {
-                        insideString = true
-                    }
-
-                    '{', '[' -> {
-                        unclosed.add(char)
-                    }
-
-                    '}', ']' -> {
-                        if (unclosed.isNotEmpty()) {
-                            val last = unclosed.last()
-                            if ((char == '}' && last == '{') || (char == ']' && last == '[')) {
-                                unclosed.removeAt(unclosed.lastIndex)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return UnclosedResult(unclosed, insideString)
-    }
-
-    val unclosedOriginal = findUnclosed(jsonStr)
-    if (unclosedOriginal.stack.isEmpty()) return jsonStr
-
-    val lastCommaIndex = findLastCommaOutsideString(jsonStr)
-    val truncated = if (lastCommaIndex != -1) jsonStr.substring(0, lastCommaIndex) else jsonStr
-    val unclosed = findUnclosed(truncated)
-    if (unclosed.stack.isEmpty()) return truncated
-
-    val closingMap = mapOf('{' to '}', '[' to ']')
-    val builder = StringBuilder(truncated)
-    if (unclosed.insideString) {
-        builder.append('"')
-    }
-    for (openChar in unclosed.stack.asReversed()) {
-        builder.append(closingMap.getValue(openChar))
-    }
-    return builder.toString()
-}
-
-private fun findLastCommaOutsideString(input: String): Int {
+    val closers = ArrayDeque<Char>()
+    val boundaries = mutableListOf<Pair<Int, String>>()
     var insideString = false
-    var escapeNext = false
-    var lastCommaIndex = -1
-    input.forEachIndexed { index, char ->
+    var escaped = false
+    for ((index, char) in jsonStr.withIndex()) {
         if (insideString) {
             when {
-                escapeNext -> escapeNext = false
-                char == '\\' -> escapeNext = true
+                escaped -> escaped = false
+                char == '\\' -> escaped = true
                 char == '"' -> insideString = false
             }
-        } else {
-            when (char) {
-                '"' -> insideString = true
-                ',' -> lastCommaIndex = index
+            continue
+        }
+
+        when (char) {
+            '"' -> {
+                insideString = true
+            }
+
+            '{', '[' -> {
+                closers.addFirst(if (char == '{') '}' else ']')
+                boundaries.add(index + 1 to closers.joinToString(""))
+            }
+
+            '}', ']' -> {
+                if (closers.removeFirstOrNull() != char) return jsonStr
+            }
+
+            ',' -> {
+                boundaries.add(index to closers.joinToString(""))
             }
         }
     }
-    return lastCommaIndex
+    if (closers.isEmpty()) return jsonStr
+    if (!insideString) boundaries.add(jsonStr.length to closers.joinToString(""))
+
+    for ((end, suffix) in boundaries.asReversed()) {
+        val candidate = jsonStr.substring(0, end).trimEnd() + suffix
+        if (runCatching { Json.parseToJsonElement(candidate) }.isSuccess) return candidate
+    }
+    return jsonStr
 }
 
 /**

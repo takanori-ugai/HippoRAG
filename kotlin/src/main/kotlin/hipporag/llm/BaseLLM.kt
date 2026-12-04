@@ -11,4 +11,10 @@ interface BaseLLM {
      * Performs inference for the given [messages].
      */
     fun infer(messages: List<Message>): LlmResult
+
+    /** Requests structured output for an extraction whose result contains [arrayField]. */
+    fun inferStructured(
+        messages: List<Message>,
+        arrayField: String,
+    ): LlmResult = infer(messages)
 }

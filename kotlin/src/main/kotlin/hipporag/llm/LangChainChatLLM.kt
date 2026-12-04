@@ -5,6 +5,8 @@ import dev.langchain4j.data.message.ChatMessage
 import dev.langchain4j.data.message.SystemMessage
 import dev.langchain4j.data.message.UserMessage
 import dev.langchain4j.model.chat.ChatModel
+import dev.langchain4j.model.chat.request.ChatRequest
+import dev.langchain4j.model.chat.request.ResponseFormat
 import hipporag.utils.LlmResult
 import hipporag.utils.Message
 
@@ -13,25 +15,33 @@ import hipporag.utils.Message
  */
 class LangChainChatLLM(
     private val model: ChatModel,
+    private val structuredFormat: ResponseFormat? = null,
 ) : BaseLLM {
     /**
      * Sends [messages] to the underlying LangChain4j model.
      */
-    override fun infer(messages: List<Message>): LlmResult {
-        val chatMessages = messages.map { toChatMessage(it) }
-        val response = model.chat(chatMessages)
-        val aiMessage = response.aiMessage()
-        val responseText = aiMessage.text()
+    override fun infer(messages: List<Message>): LlmResult = infer(messages, format = null)
 
-        val metadata = mutableMapOf<String, Any>()
+    override fun inferStructured(
+        messages: List<Message>,
+        arrayField: String,
+    ): LlmResult = infer(messages, structuredFormat)
+
+    private fun infer(
+        messages: List<Message>,
+        format: ResponseFormat?,
+    ): LlmResult {
+        val request = ChatRequest.builder().messages(messages.map { toChatMessage(it) })
+        if (format != null) request.responseFormat(format)
+        val response = model.chat(request.build())
         val tokenUsage = response.tokenUsage()
-        if (tokenUsage != null) {
-            metadata["prompt_tokens"] = tokenUsage.inputTokenCount()
-            metadata["completion_tokens"] = tokenUsage.outputTokenCount()
-            metadata["total_tokens"] = tokenUsage.totalTokenCount()
-        }
-
-        return LlmResult(response = responseText ?: "", metadata = metadata)
+        return chatResult(
+            response.aiMessage().text(),
+            response.finishReason()?.name?.lowercase(),
+            tokenUsage?.inputTokenCount(),
+            tokenUsage?.outputTokenCount(),
+            tokenUsage?.totalTokenCount(),
+        )
     }
 
     private fun toChatMessage(message: Message): ChatMessage =
@@ -42,3 +52,21 @@ class LangChainChatLLM(
             else -> throw IllegalArgumentException("Unsupported message role: '${message.role}'")
         }
 }
+
+internal fun chatResult(
+    text: String?,
+    finishReason: String?,
+    promptTokens: Int?,
+    completionTokens: Int?,
+    totalTokens: Int?,
+): LlmResult =
+    LlmResult(
+        response = text.orEmpty(),
+        metadata =
+            buildMap {
+                finishReason?.let { put("finish_reason", it) }
+                promptTokens?.let { put("prompt_tokens", it) }
+                completionTokens?.let { put("completion_tokens", it) }
+                totalTokens?.let { put("total_tokens", it) }
+            },
+    )

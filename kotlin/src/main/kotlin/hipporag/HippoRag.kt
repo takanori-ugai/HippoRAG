@@ -86,21 +86,54 @@ class HippoRag(
                 }
         }
 
-    private val workingDir: String
+    private val workingDir: String =
+        File(
+            globalConfig.saveDir,
+            "${globalConfig.llmName.replace("/", "_")}_${globalConfig.embeddingModelName.replace("/", "_")}",
+        ).path
 
-    private val llmModel: BaseLLM
-    private val openie: OpenIEBase
-    private val graph: SimpleGraph
+    private val llmModel: BaseLLM by lazy { getLlm(globalConfig) }
+    private val openie: OpenIEBase by lazy {
+        val openieMode = globalConfig.openieMode.lowercase()
+        when (openieMode) {
+            "online" -> {
+                OpenIE(llmModel)
+            }
 
-    private val embeddingModel: BaseEmbeddingModel?
+            "offline" -> {
+                VllmOfflineOpenIE(llmModel)
+            }
+
+            "transformers-offline" -> {
+                TransformersOfflineOpenIE(llmModel)
+            }
+
+            else -> {
+                logger.warn { "Unknown openieMode '${globalConfig.openieMode}', defaulting to 'online'." }
+                OpenIE(llmModel)
+            }
+        }
+    }
+    private val graph: SimpleGraph by lazy { initializeGraph() }
+
+    private val embeddingModel: BaseEmbeddingModel? =
+        if (globalConfig.openieMode.equals("offline", ignoreCase = true)) {
+            null
+        } else {
+            getEmbeddingModel().create(globalConfig, globalConfig.embeddingModelName)
+        }
     private val chunkEmbeddingStore: EmbeddingStore
-    private val entityEmbeddingStore: EmbeddingStore
-    private val factEmbeddingStore: EmbeddingStore
+    private val entityEmbeddingStore: EmbeddingStore by lazy {
+        EmbeddingStore(embeddingModel, File(workingDir, "entity_embeddings").path, "entity")
+    }
+    private val factEmbeddingStore: EmbeddingStore by lazy {
+        EmbeddingStore(embeddingModel, File(workingDir, "fact_embeddings").path, "fact")
+    }
 
     private val promptTemplateManager: PromptTemplateManager
 
     private val openieResultsPath: String
-    private val rerankFilter: DSPyFilter
+    private val rerankFilter: DSPyFilter by lazy { DSPyFilter(llmModel, globalConfig.rerankDspyFilePath) }
 
     private var readyToRetrieve: Boolean = false
 
@@ -133,67 +166,12 @@ class HippoRag(
         val configDump = globalConfig.toMap().entries.joinToString(",\n  ") { (k, v) -> "$k = $v" }
         logger.debug { "HippoRAG init with config:\n  $configDump\n" }
 
-        val llmLabel = globalConfig.llmName.replace("/", "_")
-        val embeddingLabel = globalConfig.embeddingModelName.replace("/", "_")
-        workingDir = File(globalConfig.saveDir, "${llmLabel}_$embeddingLabel").path
-
-        if (!File(workingDir).exists()) {
-            logger.info { "Creating working directory: $workingDir" }
-            File(workingDir).mkdirs()
-        }
-
-        llmModel = getLlm(globalConfig)
-
-        val openieMode = globalConfig.openieMode.lowercase()
-
-        openie =
-            when (openieMode) {
-                "online" -> {
-                    OpenIE(llmModel)
-                }
-
-                "offline" -> {
-                    VllmOfflineOpenIE(llmModel)
-                }
-
-                "transformers-offline" -> {
-                    TransformersOfflineOpenIE(llmModel)
-                }
-
-                else -> {
-                    logger.warn { "Unknown openieMode '${globalConfig.openieMode}', defaulting to 'online'." }
-                    OpenIE(llmModel)
-                }
-            }
-
-        graph = initializeGraph()
-
-        embeddingModel =
-            if (openieMode == "offline") {
-                null
-            } else {
-                getEmbeddingModel().create(globalConfig, globalConfig.embeddingModelName)
-            }
-
         chunkEmbeddingStore =
             EmbeddingStore(
                 embeddingModel,
                 File(workingDir, "chunk_embeddings").path,
                 "chunk",
             )
-        entityEmbeddingStore =
-            EmbeddingStore(
-                embeddingModel,
-                File(workingDir, "entity_embeddings").path,
-                "entity",
-            )
-        factEmbeddingStore =
-            EmbeddingStore(
-                embeddingModel,
-                File(workingDir, "fact_embeddings").path,
-                "fact",
-            )
-
         promptTemplateManager =
             PromptTemplateManager(
                 roleMapping = mapOf("system" to "system", "user" to "user", "assistant" to "assistant"),
@@ -204,8 +182,15 @@ class HippoRag(
                 globalConfig.saveDir,
                 "openie_results_ner_${globalConfig.llmName.replace("/", "_")}.json",
             ).path
+    }
 
-        rerankFilter = DSPyFilter(llmModel, globalConfig.rerankDspyFilePath)
+    internal fun indexPassages(docs: List<String>) {
+        chunkEmbeddingStore.insertStrings(docs)
+    }
+
+    internal fun deletePassages(docs: List<String>) {
+        val ids = docs.mapNotNull { chunkEmbeddingStore.textToHashId[it] }
+        if (ids.isNotEmpty()) chunkEmbeddingStore.delete(ids)
     }
 
     private fun initializeGraph(): SimpleGraph {
@@ -237,14 +222,7 @@ class HippoRag(
         val (allOpenieInfo, chunkKeysToProcess) = loadExistingOpenie(chunks.keys.toList())
         val newOpenieRows = chunks.filterKeys { it in chunkKeysToProcess }
 
-        if (chunkKeysToProcess.isNotEmpty()) {
-            val (newNerResults, newTripleResults) = openie.batchOpenie(newOpenieRows)
-            mergeOpenieResults(allOpenieInfo, newOpenieRows, newNerResults, newTripleResults)
-        }
-
-        if (globalConfig.saveOpenie) {
-            saveOpenieResults(allOpenieInfo)
-        }
+        extractAndSaveOpenie(allOpenieInfo, newOpenieRows)
 
         logger.info { "Offline OpenIE complete. Run online indexing for future retrieval." }
     }
@@ -270,27 +248,20 @@ class HippoRag(
             return
         }
 
-        chunkEmbeddingStore.insertStrings(cleanedDocs)
-        val chunkToRows = chunkEmbeddingStore.getAllIdToRows()
+        val chunkToRows = chunkEmbeddingStore.getAllIdToRows() + chunkEmbeddingStore.getMissingStringHashIds(cleanedDocs)
 
         val (allOpenieInfo, chunkKeysToProcess) = loadExistingOpenie(chunkToRows.keys.toList())
         val newOpenieRows = chunkToRows.filterKeys { it in chunkKeysToProcess }
 
-        if (chunkKeysToProcess.isNotEmpty()) {
-            val (newNerResults, newTripleResults) = openie.batchOpenie(newOpenieRows)
-            mergeOpenieResults(allOpenieInfo, newOpenieRows, newNerResults, newTripleResults)
-        }
+        extractAndSaveOpenie(allOpenieInfo, newOpenieRows)
 
-        if (globalConfig.saveOpenie) {
-            saveOpenieResults(allOpenieInfo)
-        }
-
-        val (nerResults, tripleResults) = reformatOpenieResults(allOpenieInfo)
+        val (nerResults, tripleResults) = reformatOpenieResults(allOpenieInfo.filter { it.idx in chunkToRows })
 
         check(chunkToRows.size == nerResults.size && chunkToRows.size == tripleResults.size) {
             "len(chunkToRows): ${chunkToRows.size}, len(nerResults): ${nerResults.size}, len(tripleResults): ${tripleResults.size}"
         }
 
+        chunkEmbeddingStore.insertStrings(cleanedDocs)
         val chunkIds = chunkToRows.keys.toList()
         val chunkTriples =
             chunkIds.map { chunkId ->
@@ -319,6 +290,7 @@ class HippoRag(
             addSynonymyEdges()
             augmentGraph()
             saveIgraph()
+            readyToRetrieve = false
         }
     }
 
@@ -550,10 +522,6 @@ class HippoRag(
             queries = queries,
             numToRetrieve = numToRetrieve,
             goldDocs = goldDocs,
-            perQueryRetrieval = { query ->
-                logger.info { "Performing DPR retrieval for query." }
-                densePassageRetrieval(query)
-            },
             logTimings = {
                 logger.info { "Total Retrieval Time ${String.format(Locale.US, "%.2f", allRetrievalTimeSeconds)}s" }
             },
@@ -784,35 +752,32 @@ class HippoRag(
         return allOpenieInfo to chunkKeysToSave
     }
 
-    private fun mergeOpenieResults(
+    private fun extractAndSaveOpenie(
         allOpenieInfo: MutableList<OpenieDoc>,
-        chunksToSave: Map<String, EmbeddingRow>,
-        nerResultsDict: Map<String, NerRawOutput>,
-        tripleResultsDict: Map<String, TripleRawOutput>,
+        rows: Map<String, EmbeddingRow>,
     ) {
-        for ((chunkKey, row) in chunksToSave) {
-            val passage = row.content
-            val nerOutput = nerResultsDict[chunkKey]
-            val tripleOutput = tripleResultsDict[chunkKey]
-            if (nerOutput == null || tripleOutput == null) {
-                logger.error { "Missing OpenIE results for chunk $chunkKey" }
+        var failures = 0
+        if (rows.isNotEmpty()) {
+            val (nerResults, tripleResults) = openie.batchOpenie(rows)
+            for ((id, row) in rows) {
+                val ner = nerResults[id]
+                val triples = tripleResults[id]
+                if (ner == null || triples == null || "error" in ner.metadata || "error" in triples.metadata) {
+                    failures++
+                    continue
+                }
+                allOpenieInfo.add(OpenieDoc(id, row.content, ner.uniqueEntities, triples.triples))
             }
-            val chunkOpenieInfo =
-                OpenieDoc(
-                    idx = chunkKey,
-                    passage = passage,
-                    extractedEntities = nerOutput?.uniqueEntities ?: emptyList(),
-                    extractedTriples = tripleOutput?.triples ?: emptyList(),
-                )
-            allOpenieInfo.add(chunkOpenieInfo)
         }
+        if (globalConfig.saveOpenie) saveOpenieResults(allOpenieInfo)
+        check(failures == 0) { "OpenIE failed for $failures of ${rows.size} passages. Retry indexing to resume extraction." }
     }
 
     private fun retrieveInternal(
         queries: List<String>,
         numToRetrieve: Int?,
         goldDocs: List<List<String>>?,
-        perQueryRetrieval: (String) -> Pair<List<Int>, DoubleArray>,
+        perQueryRetrieval: ((String) -> Pair<List<Int>, DoubleArray>)? = null,
         logTimings: () -> Unit,
     ): Pair<List<QuerySolution>, Map<String, Double>?> {
         val retrieveStart = nowSeconds()
@@ -829,28 +794,54 @@ class HippoRag(
         val k = numToRetrieve ?: globalConfig.retrievalTopK
         val retrievalRecallEvaluator = if (goldDocs != null) RetrievalRecall() else null
 
-        if (!readyToRetrieve) {
-            prepareRetrievalObjects()
+        val docKeys: List<String>
+        val retrieveQuery: (String) -> Pair<List<Int>, DoubleArray>
+        if (perQueryRetrieval != null) {
+            if (!readyToRetrieve) {
+                prepareRetrievalObjects()
+            }
+            getQueryEmbeddings(queries)
+            docKeys = passageNodeKeys
+            retrieveQuery = perQueryRetrieval
+        } else {
+            docKeys = chunkEmbeddingStore.getAllIds()
+            val docEmbeddings = chunkEmbeddingStore.getEmbeddings(docKeys)
+            val uniqueQueries = queries.distinct()
+            val queryEmbeddings =
+                if (docKeys.isEmpty() || uniqueQueries.isEmpty()) {
+                    emptyMap()
+                } else {
+                    val embeddings =
+                        embeddingModel.batchEncode(
+                            uniqueQueries,
+                            instruction = getQueryInstruction("query_to_passage"),
+                            norm = true,
+                        )
+                    check(embeddings.size == uniqueQueries.size) { "Expected an embedding for each DPR query" }
+                    uniqueQueries.zip(embeddings.toList()).toMap()
+                }
+            retrieveQuery = { query ->
+                val embedding = queryEmbeddings[query]
+                if (embedding == null) emptyList<Int>() to DoubleArray(0) else rankPassages(docEmbeddings, embedding)
+            }
         }
-
-        getQueryEmbeddings(queries)
 
         val retrievalResults = mutableListOf<QuerySolution>()
 
         for (query in queries) {
-            val (sortedDocIds, sortedDocScores) = perQueryRetrieval(query)
+            val (sortedDocIds, sortedDocScores) = retrieveQuery(query)
             val docPairs = sortedDocIds.zip(sortedDocScores.toList())
-            val validPairs = docPairs.filter { (idx, _) -> idx in passageNodeKeys.indices }
+            val validPairs = docPairs.filter { (idx, _) -> idx in docKeys.indices }
             if (validPairs.size < docPairs.size) {
                 logger.error {
                     "Retrieval returned ${docPairs.size - validPairs.size} out-of-range indices; " +
-                        "passageNodeKeys size=${passageNodeKeys.size}"
+                        "passage count=${docKeys.size}"
                 }
             }
 
             val topKDocs =
                 validPairs.take(k).map { (idx, _) ->
-                    chunkEmbeddingStore.getRow(passageNodeKeys[idx]).content
+                    chunkEmbeddingStore.getRow(docKeys[idx]).content
                 }
             val topKScores = validPairs.take(k).map { it.second }.toDoubleArray()
 
@@ -1068,9 +1059,11 @@ class HippoRag(
         factEmbeddings = factEmbeddingStore.getEmbeddings(factNodeKeys)
 
         val (allOpenieInfo, _) = loadExistingOpenie(emptyList())
+        val indexedPassages = passageNodeKeys.toHashSet()
+        val indexedOpenieInfo = allOpenieInfo.filter { it.idx in indexedPassages }
 
         procTriplesToDocs = mutableMapOf()
-        for (doc in allOpenieInfo) {
+        for (doc in indexedOpenieInfo) {
             val triples = flattenFacts(listOf(doc.extractedTriples))
             for (triple in triples) {
                 if (triple.size == 3) {
@@ -1084,7 +1077,7 @@ class HippoRag(
         }
 
         if (entNodeToChunkIds == null) {
-            val (nerResults, tripleResults) = reformatOpenieResults(allOpenieInfo)
+            val (nerResults, tripleResults) = reformatOpenieResults(indexedOpenieInfo)
 
             if (!(passageNodeKeys.size == nerResults.size && passageNodeKeys.size == tripleResults.size)) {
                 logger.warn {
@@ -1214,7 +1207,14 @@ class HippoRag(
             return emptyList<Int>() to DoubleArray(0)
         }
 
-        val scores = dot(passageEmbeddings, queryEmbedding)
+        return rankPassages(passageEmbeddings, queryEmbedding)
+    }
+
+    private fun rankPassages(
+        embeddings: Array<DoubleArray>,
+        queryEmbedding: DoubleArray,
+    ): Pair<List<Int>, DoubleArray> {
+        val scores = dot(embeddings, queryEmbedding)
         val normalized = minMaxNormalize(scores)
         val sortedDocIds = argsortDesc(normalized)
         val sortedScores = sortedDocIds.map { normalized[it] }.toDoubleArray()
@@ -1437,7 +1437,7 @@ class HippoRag(
         damping: Double = 0.5,
     ): Pair<List<Int>, DoubleArray> {
         val cleanedReset = resetProb.map { if (it.isNaN() || it < 0.0) 0.0 else it }.toDoubleArray()
-        val pagerankScores = graph.personalizedPageRank(cleanedReset, damping)
+        val pagerankScores = graph.personalizedPageRank(cleanedReset, damping, directed = false)
 
         val docScores = passageNodeIdxs.map { pagerankScores[it] }.toDoubleArray()
         val sortedDocIds = argsortDesc(docScores)

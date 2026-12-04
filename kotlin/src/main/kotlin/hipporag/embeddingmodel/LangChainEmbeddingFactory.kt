@@ -22,7 +22,11 @@ class LangChainEmbeddingFactory : EmbeddingModelFactory {
         embeddingModelName: String,
     ): BaseEmbeddingModel {
         val model = buildEmbeddingModel(globalConfig, embeddingModelName)
-        return LangChainEmbeddingModel(model)
+        return LangChainEmbeddingModel(
+            model = model,
+            batchSize = globalConfig.embeddingBatchSize,
+            includeInstruction = model !is OpenAiEmbeddingModel && model !is AzureOpenAiEmbeddingModel,
+        )
     }
 
     private fun buildEmbeddingModel(
