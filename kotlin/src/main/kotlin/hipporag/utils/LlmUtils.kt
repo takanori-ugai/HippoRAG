@@ -75,7 +75,16 @@ fun safeUnicodeDecode(content: ByteArray): String = safeUnicodeDecode(content.to
 /**
  * Closes truncated JSON at the last boundary that preserves complete values.
  */
-fun fixBrokenGeneratedJson(jsonStr: String): String {
+fun fixBrokenGeneratedJson(jsonStr: String): String =
+    recoverTruncatedJson(jsonStr) { candidate, _ ->
+        candidate.takeIf { runCatching { Json.parseToJsonElement(it) }.isSuccess }
+    } ?: jsonStr
+
+internal fun <T : Any> recoverTruncatedJson(
+    jsonStr: String,
+    keepArrayEntriesIntact: Boolean = false,
+    parse: (candidate: String, suffix: String) -> T?,
+): T? {
     val closers = ArrayDeque<Char>()
     val boundaries = mutableListOf<Pair<Int, String>>()
     var insideString = false
@@ -101,22 +110,25 @@ fun fixBrokenGeneratedJson(jsonStr: String): String {
             }
 
             '}', ']' -> {
-                if (closers.removeFirstOrNull() != char) return jsonStr
+                if (closers.removeFirstOrNull() != char) return null
             }
 
             ',' -> {
-                boundaries.add(index to closers.joinToString(""))
+                // A cut inside a nested array can change the apparent number of fields in a triple.
+                if (!keepArrayEntriesIntact || closers.firstOrNull() != ']' || closers.getOrNull(1) != ']') {
+                    boundaries.add(index to closers.joinToString(""))
+                }
             }
         }
     }
-    if (closers.isEmpty()) return jsonStr
+    if (closers.isEmpty()) return parse(jsonStr, "")
     if (!insideString) boundaries.add(jsonStr.length to closers.joinToString(""))
 
     for ((end, suffix) in boundaries.asReversed()) {
         val candidate = jsonStr.substring(0, end).trimEnd() + suffix
-        if (runCatching { Json.parseToJsonElement(candidate) }.isSuccess) return candidate
+        parse(candidate, suffix)?.let { return it }
     }
-    return jsonStr
+    return null
 }
 
 /**

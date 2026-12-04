@@ -62,9 +62,11 @@ internal fun extractResponseArray(
 
     val start = body.indexOfFirst { it == '{' || it == '[' }
     if (start < 0) return null
-    val repaired = parse(fixBrokenGeneratedJson(body.substring(start))) ?: return null
-    val complete = completeValues(repaired)
-    return if (complete.isEmpty()) null else JsonArray(complete)
+    return recoverTruncatedJson(body.substring(start), keepArrayEntriesIntact = key == "triples") { candidate, suffix ->
+        val values = parse(candidate) ?: return@recoverTruncatedJson null
+        val complete = completeValues(values)
+        if (complete.isNotEmpty() || (values.isEmpty() && ']' !in suffix)) JsonArray(complete) else null
+    }
 }
 
 private fun isNonBlankJsonString(value: JsonElement): Boolean = value is JsonPrimitive && value.isString && value.content.isNotBlank()

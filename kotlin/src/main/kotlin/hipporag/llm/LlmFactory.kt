@@ -10,12 +10,15 @@ import java.io.File
 
 private val logger = KotlinLogging.logger {}
 
+internal fun usesGptCompletionLimit(modelName: String): Boolean = "gpt" in modelName
+
 /**
  * Builds an LLM client from [globalConfig].
  */
 fun getLlm(globalConfig: BaseConfig): BaseLLM {
     val provider = globalConfig.llmProvider?.lowercase()
     val modelName = globalConfig.llmName
+    val gptCompletionLimit = usesGptCompletionLimit(modelName)
     val temperature = globalConfig.temperature
     val choices = globalConfig.numGenChoices
     require(choices >= 1) { "numGenChoices must be at least 1" }
@@ -64,7 +67,7 @@ fun getLlm(globalConfig: BaseConfig): BaseLLM {
                 backend = "azure"
                 endpoint = globalConfig.azureEndpoint
                 deployment = globalConfig.azureDeploymentName ?: modelName
-                if (choices > 1) {
+                if (choices > 1 || gptCompletionLimit) {
                     AzureMultiChoiceLLM(globalConfig, checkNotNull(endpoint), deployment, apiKey, structuredFormat)
                 } else {
                     val model =
@@ -120,9 +123,10 @@ fun getLlm(globalConfig: BaseConfig): BaseLLM {
                             .maxRetries(0)
                             .apply {
                                 endpoint?.let { baseUrl(it) }
-                                globalConfig.maxNewTokens?.let { maxTokens(it) }
+                                val limit = globalConfig.maxNewTokens
+                                if (gptCompletionLimit) maxCompletionTokens(limit) else maxTokens(limit)
                             }.build()
-                    LangChainChatLLM(model, structuredFormat)
+                    LangChainChatLLM(model, structuredFormat, gptCompletionLimit)
                 }
             }
         }
@@ -140,7 +144,7 @@ fun getLlm(globalConfig: BaseConfig): BaseLLM {
                 "maxTokens" to globalConfig.maxNewTokens.toString(),
                 "choices" to choices.toString(),
                 "structuredFormat" to globalConfig.responseFormat?.get("type").orEmpty(),
-            ),
+            ) + if (gptCompletionLimit && backend != "ollama") mapOf("tokenLimitField" to "max_completion_tokens") else emptyMap(),
         maxAttempts = globalConfig.maxRetryAttempts,
     )
 }

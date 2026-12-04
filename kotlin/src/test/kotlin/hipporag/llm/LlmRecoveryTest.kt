@@ -6,27 +6,37 @@ import com.azure.ai.openai.models.ChatCompletions
 import com.azure.ai.openai.models.ChatCompletionsOptions
 import com.azure.json.JsonProviders
 import com.sun.net.httpserver.HttpServer
+import dev.langchain4j.exception.AuthenticationException
+import dev.langchain4j.exception.HttpException
 import hipporag.HippoRag
 import hipporag.config.BaseConfig
 import hipporag.informationextraction.OpenIE
 import hipporag.utils.EmbeddingRow
 import hipporag.utils.LlmResult
 import hipporag.utils.Message
+import hipporag.utils.OpenieResults
 import hipporag.utils.applyConfigOverrides
+import hipporag.utils.computeMdHashId
+import hipporag.utils.extractResponseArray
+import hipporag.utils.jsonWithDefaults
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkConstructor
 import io.mockk.mockkStatic
 import io.mockk.slot
 import io.mockk.unmockkConstructor
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.net.InetSocketAddress
+import java.security.MessageDigest
+import java.sql.DriverManager
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
@@ -113,6 +123,36 @@ class LlmRecoveryTest {
             val noFormat = applyConfigOverrides(config.copy(), Json.parseToJsonElement("""{"response_format":null}""").jsonObject)
             assertFalse(getLlm(noFormat).inferStructured(messages, "named_entities").cacheHit)
             assertNull(Json.parseToJsonElement(requests.last()).jsonObject["response_format"])
+
+            for (choices in listOf(1, 2)) {
+                val limitedConfig = config.copy(numGenChoices = choices)
+                val limited = getLlm(limitedConfig).infer(messages, maxOutputTokens = 512)
+                assertFalse(limited.cacheHit)
+                val limitedRequest = Json.parseToJsonElement(requests.last()).jsonObject
+                assertEquals(512, limitedRequest.getValue("max_tokens").jsonPrimitive.int)
+                val requestCount = requests.size
+                assertTrue(getLlm(limitedConfig).infer(messages, maxOutputTokens = 512).cacheHit)
+                assertEquals(requestCount, requests.size)
+            }
+
+            for (choices in listOf(1, 2)) {
+                val gpt = getLlm(config.copy(llmName = "gpt-4o-mini", numGenChoices = choices))
+                gpt.inferStructured(messages, "named_entities")
+                val structuredRequest = Json.parseToJsonElement(requests.last()).jsonObject
+                assertEquals(32, structuredRequest.getValue("max_completion_tokens").jsonPrimitive.int)
+                assertEquals(format, structuredRequest["response_format"])
+                assertNull(structuredRequest["max_tokens"])
+
+                gpt.infer(messages, maxOutputTokens = 512)
+                val limitedRequest = Json.parseToJsonElement(requests.last()).jsonObject
+                assertEquals(512, limitedRequest.getValue("max_completion_tokens").jsonPrimitive.int)
+                assertNull(limitedRequest["max_tokens"])
+                assertNull(limitedRequest["response_format"])
+            }
+            getLlm(config.copy(llmName = "gpt-4o-mini", maxNewTokens = null)).infer(messages)
+            val unlimitedRequest = Json.parseToJsonElement(requests.last()).jsonObject
+            assertNull(unlimitedRequest["max_completion_tokens"])
+            assertNull(unlimitedRequest["max_tokens"])
         } finally {
             server.stop(0)
             temp.deleteRecursively()
@@ -140,6 +180,7 @@ class LlmRecoveryTest {
             val config =
                 BaseConfig(
                     saveDir = temp.path,
+                    llmName = "test-model",
                     azureEndpoint = "https://test.invalid",
                     azureApiKey = "test-key",
                     azureDeploymentName = "test-deployment",
@@ -155,6 +196,22 @@ class LlmRecoveryTest {
             assertEquals(17L, options.captured.seed)
             assertEquals(32, options.captured.maxTokens)
             assertEquals("json_object", options.captured.responseFormat.type)
+
+            getLlm(config).infer(listOf(Message("user", "Rerank these facts")), maxOutputTokens = 512)
+            assertEquals(512, options.captured.maxTokens)
+            assertNull(options.captured.responseFormat)
+
+            for (choices in listOf(1, 2)) {
+                val gpt = getLlm(config.copy(llmName = "gpt-4o-mini", numGenChoices = choices))
+                gpt.inferStructured(listOf(Message("user", "JSON entities")), "named_entities")
+                assertEquals(32, options.captured.maxCompletionTokens)
+                assertNull(options.captured.maxTokens)
+                assertEquals("json_object", options.captured.responseFormat.type)
+
+                gpt.infer(listOf(Message("user", "Rerank these facts")), maxOutputTokens = 512)
+                assertEquals(512, options.captured.maxCompletionTokens)
+                assertNull(options.captured.maxTokens)
+            }
         } finally {
             unmockkConstructor(OpenAIClientBuilder::class)
             temp.deleteRecursively()
@@ -162,8 +219,121 @@ class LlmRecoveryTest {
     }
 
     @Test
+    fun cacheRecoversAfterInitializationFailureAndRepairsUnreadableRows() {
+        val temp = createTempDirectory().toFile()
+        try {
+            val file = File(temp, "responses.sqlite")
+            assertTrue(file.mkdir())
+            var calls = 0
+            val delegate =
+                object : BaseLLM {
+                    override fun infer(messages: List<Message>): LlmResult = LlmResult("response ${++calls}", emptyMap())
+                }
+            val llm = CachedLLM(delegate, file, emptyMap(), maxAttempts = 1)
+            val messages = listOf(Message("user", "request"))
+            assertEquals("response 1", llm.infer(messages).response)
+            assertTrue(file.delete())
+            Thread.sleep(1100)
+            assertEquals("response 2", llm.infer(messages).response)
+            assertTrue(llm.infer(messages).cacheHit)
+
+            DriverManager.getConnection("jdbc:sqlite:${file.path}").use { connection ->
+                connection.createStatement().use { it.executeUpdate("UPDATE kotlin_responses SET result = 'unreadable'") }
+            }
+            assertEquals("response 3", llm.infer(messages).response)
+            assertEquals(LlmResult("response 3", emptyMap(), cacheHit = true), llm.infer(messages))
+            assertEquals(3, calls)
+        } finally {
+            temp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun unrelatedCacheHitDoesNotWaitForProviderRequest() {
+        val temp = createTempDirectory().toFile()
+        val enteredProvider = CountDownLatch(1)
+        val releaseProvider = CountDownLatch(1)
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val requests = (0..64).map { listOf(Message("user", "request $it")) }
+            val serializer = ListSerializer(Message.serializer())
+            val json = jsonWithDefaults()
+            val (cached, blocked) =
+                requests
+                    .groupBy { messages ->
+                        val inputs = "{}\n\n${json.encodeToString(serializer, messages)}"
+                        val digest = MessageDigest.getInstance("SHA-256").digest(inputs.toByteArray())
+                        digest[0].toInt() and 63
+                    }.values
+                    .first { it.size > 1 }
+            val delegate =
+                object : BaseLLM {
+                    override fun infer(messages: List<Message>): LlmResult {
+                        if (messages == blocked) {
+                            enteredProvider.countDown()
+                            check(releaseProvider.await(10, TimeUnit.SECONDS))
+                        }
+                        return LlmResult(messages.single().content, emptyMap())
+                    }
+                }
+            val llm = CachedLLM(delegate, File(temp, "responses.sqlite"), emptyMap(), maxAttempts = 1)
+            llm.infer(cached)
+            val pending = executor.submit<LlmResult> { llm.infer(blocked) }
+            assertTrue(enteredProvider.await(5, TimeUnit.SECONDS))
+            val hit = executor.submit<LlmResult> { llm.infer(cached) }
+            assertTrue(hit.get(5, TimeUnit.SECONDS).cacheHit)
+            releaseProvider.countDown()
+            assertEquals(blocked.single().content, pending.get(5, TimeUnit.SECONDS).response)
+        } finally {
+            releaseProvider.countDown()
+            executor.shutdownNow()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+            temp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun mappedAuthenticationFailureIsNotRetriedAndDoesNotPoisonTheRequestKey() {
+        val temp = createTempDirectory().toFile()
+        try {
+            var calls = 0
+            val delegate =
+                object : BaseLLM {
+                    override fun infer(messages: List<Message>): LlmResult {
+                        if (++calls == 1) throw AuthenticationException(HttpException(401, "invalid credentials"))
+                        return LlmResult("recovered", emptyMap())
+                    }
+                }
+            val llm = CachedLLM(delegate, File(temp, "responses.sqlite"), emptyMap(), maxAttempts = 5)
+            val messages = listOf(Message("user", "request"))
+            assertFailsWith<AuthenticationException> { llm.infer(messages) }
+            assertEquals(1, calls)
+            assertEquals("recovered", llm.infer(messages).response)
+        } finally {
+            temp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun truncatedTriplesPreserveOnlyCompleteEntries() {
+        fun recover(response: String): String? =
+            extractResponseArray(LlmResult(response, mapOf("finish_reason" to "length")), "triples", Json)?.toString()
+
+        assertEquals("[]", recover("""{"triples":[]"""))
+        assertNull(recover("""{"triples":["""))
+        assertNull(recover("""{"triples":[["Ada","left","London","extra"""))
+        assertNull(recover("""{"triples":[["Ada","left","London","""))
+        assertEquals("""[["Ada","left","London"]]""", recover("""{"triples":[["Ada","left","London""""))
+        assertEquals(
+            """[["Grace","visited","Paris"]]""",
+            recover("""{"triples":[["Grace","visited","Paris"],["Ada","left","London","extra"""),
+        )
+    }
+
+    @Test
     fun onlineOpenieOverlapsRequestsAndKeepsCompleteTruncatedValues() {
         val concurrentNer = CountDownLatch(2)
+        val namedEntities = mapOf("first passage" to "Ada", "second passage" to "Grace")
         val model =
             object : BaseLLM {
                 override fun infer(messages: List<Message>): LlmResult = error("Structured inference expected")
@@ -172,32 +342,61 @@ class LlmRecoveryTest {
                     messages: List<Message>,
                     arrayField: String,
                 ): LlmResult {
+                    val prompt = messages.last().content
+                    val (passage, entity) = namedEntities.entries.single { (passage, _) -> passage in prompt }
                     if (arrayField == "named_entities") {
                         concurrentNer.countDown()
                         check(concurrentNer.await(5, TimeUnit.SECONDS)) { "NER requests ran sequentially" }
                         return LlmResult(
                             """```json
-                              |{"named_entities":["Ada","London","incomplete
+                              |{"named_entities":["$entity","incomplete
                             """.trimMargin(),
                             mapOf("finish_reason" to "length"),
                         )
                     }
-                    assertTrue(messages.last().content.contains("London"))
+                    assertTrue(entity in prompt)
+                    assertFalse(namedEntities.filterKeys { it != passage }.values.single() in prompt)
                     return LlmResult(
-                        """{"triples":[["Ada","visited","London"],["Ada","left","incomplete""",
+                        """{"triples":[["$entity","visited","London"],["$entity","left","incomplete""",
                         mapOf("finish_reason" to "length"),
                         cacheHit = true,
                     )
                 }
             }
-        val rows = listOf("first", "second").associateWith { EmbeddingRow(it, "Ada visited London") }
+        val rows = namedEntities.keys.associateWith { EmbeddingRow(it, it) }
         val (entities, triples) = OpenIE(model).batchOpenie(rows)
 
         assertEquals(rows.keys, triples.keys)
         for (id in rows.keys) {
-            assertEquals(listOf("Ada", "London"), entities.getValue(id).uniqueEntities)
-            assertEquals(listOf(listOf("Ada", "visited", "London")), triples.getValue(id).triples)
+            val entity = namedEntities.getValue(id)
+            assertEquals(listOf(entity), entities.getValue(id).uniqueEntities)
+            assertEquals(listOf(listOf(entity, "visited", "London")), triples.getValue(id).triples)
             assertEquals(true, triples.getValue(id).metadata["cache_hit"])
+        }
+    }
+
+    @Test
+    fun openieCacheReusesPassagesWithMissingOrStaleIds() {
+        val temp = createTempDirectory().toFile()
+        try {
+            val config = BaseConfig(saveDir = temp.path, openieMode = "offline", llmProvider = "bedrock")
+            val cache = File(temp, "openie_results_ner_${config.llmName}.json")
+            cache.writeText(
+                """
+                {"docs":[
+                  {"passage":"Ada visited London","extracted_entities":["Ada"],"extracted_triples":[["Ada","visited","London"]]},
+                  {"idx":"stale-id","passage":"Grace visited Paris","extracted_entities":["Grace"],"extracted_triples":[]}
+                ],"avg_ent_chars":4,"avg_ent_words":1}
+                """.trimIndent(),
+            )
+            val passages = listOf("Ada visited London", "Grace visited Paris")
+            HippoRag(config).preOpenie(passages)
+
+            val docs = jsonWithDefaults().decodeFromString<OpenieResults>(cache.readText()).docs
+            assertEquals(passages.map { computeMdHashId(it, prefix = "chunk-") }, docs.map { it.idx })
+            assertEquals(listOf(listOf("Ada", "visited", "London")), docs.first().extractedTriples)
+        } finally {
+            temp.deleteRecursively()
         }
     }
 

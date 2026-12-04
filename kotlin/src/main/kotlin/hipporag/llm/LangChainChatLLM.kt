@@ -7,6 +7,7 @@ import dev.langchain4j.data.message.UserMessage
 import dev.langchain4j.model.chat.ChatModel
 import dev.langchain4j.model.chat.request.ChatRequest
 import dev.langchain4j.model.chat.request.ResponseFormat
+import dev.langchain4j.model.openai.OpenAiChatRequestParameters
 import hipporag.utils.LlmResult
 import hipporag.utils.Message
 
@@ -16,11 +17,17 @@ import hipporag.utils.Message
 class LangChainChatLLM(
     private val model: ChatModel,
     private val structuredFormat: ResponseFormat? = null,
+    private val gptCompletionLimit: Boolean = false,
 ) : BaseLLM {
     /**
      * Sends [messages] to the underlying LangChain4j model.
      */
     override fun infer(messages: List<Message>): LlmResult = infer(messages, format = null)
+
+    override fun infer(
+        messages: List<Message>,
+        maxOutputTokens: Int,
+    ): LlmResult = infer(messages, format = null, maxOutputTokens = maxOutputTokens)
 
     override fun inferStructured(
         messages: List<Message>,
@@ -30,9 +37,21 @@ class LangChainChatLLM(
     private fun infer(
         messages: List<Message>,
         format: ResponseFormat?,
+        maxOutputTokens: Int? = null,
     ): LlmResult {
         val request = ChatRequest.builder().messages(messages.map { toChatMessage(it) })
-        if (format != null) request.responseFormat(format)
+        if (gptCompletionLimit && maxOutputTokens != null) {
+            val parameters =
+                OpenAiChatRequestParameters
+                    .builder()
+                    .maxCompletionTokens(maxOutputTokens)
+                    .responseFormat(format)
+                    .build()
+            request.parameters(parameters)
+        } else {
+            if (format != null) request.responseFormat(format)
+            if (maxOutputTokens != null) request.maxOutputTokens(maxOutputTokens)
+        }
         val response = model.chat(request.build())
         val tokenUsage = response.tokenUsage()
         return chatResult(

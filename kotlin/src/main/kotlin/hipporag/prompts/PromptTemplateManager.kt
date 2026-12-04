@@ -23,7 +23,6 @@ import kotlin.OptIn
 class PromptTemplateManager(
     private val roleMapping: Map<String, String>,
 ) {
-    private val logger = KotlinLogging.logger {}
     private val templates: Map<String, PromptTemplate> = PromptTemplates.templates
 
     /**
@@ -45,14 +44,14 @@ class PromptTemplateManager(
         return when (template) {
             is PromptTemplate.Text -> {
                 listOf(
-                    Message(role = roleMapping["user"] ?: "user", content = substitute(template.template, variables)),
+                    Message(role = roleMapping["user"] ?: "user", content = substitutePrompt(template.template, variables)),
                 )
             }
 
             is PromptTemplate.Chat -> {
                 template.messages.map { msg ->
                     val role = roleMapping[msg.role] ?: msg.role
-                    Message(role = role, content = substitute(msg.content, variables))
+                    Message(role = role, content = substitutePrompt(msg.content, variables))
                 }
             }
         }
@@ -63,21 +62,24 @@ class PromptTemplateManager(
 
     /** Returns true if [name] exists in the template catalog. */
     fun isTemplateNameValid(name: String): Boolean = templates.containsKey(name)
+}
 
-    private fun substitute(
-        template: String,
-        variables: Map<String, String>,
-    ): String {
-        val pattern = Regex("""\$\{(\w+)\}""")
-        return pattern.replace(template) { match ->
-            val key = match.groupValues[1]
-            variables[key] ?: run {
-                logger.warn { "Missing prompt variable '$key'." }
-                match.value
-            }
+private val promptPlaceholder = Regex("""\$(\$|[a-zA-Z_][a-zA-Z_0-9]*|\{[a-zA-Z_][a-zA-Z_0-9]*\})?""")
+
+internal fun substitutePrompt(
+    template: String,
+    variables: Map<String, String>,
+): String =
+    promptPlaceholder.replace(template) { match ->
+        val placeholder = match.groups[1]?.value
+        require(placeholder != null) { "Invalid prompt placeholder at offset ${match.range.first}" }
+        if (placeholder == "$") {
+            "$"
+        } else {
+            val key = placeholder.removeSurrounding("{", "}")
+            requireNotNull(variables[key]) { "Missing prompt variable '$key'." }
         }
     }
-}
 
 /**
  * Sealed prompt template representation loaded from JSON resources.
@@ -131,50 +133,32 @@ object PromptTemplates {
         loadTemplates()
     }
 
-    private val json =
-        jsonWithDefaults {
-            isLenient = true
-            ignoreUnknownKeys = true
-        }
+    private val json = jsonWithDefaults { ignoreUnknownKeys = true }
 
-    private fun loadTemplates(): Map<String, PromptTemplate> {
+    internal fun loadTemplates(classLoader: ClassLoader = javaClass.classLoader): Map<String, PromptTemplate> {
         val templatesPath = "prompts/templates"
-        val classLoader = this::class.java.classLoader
-        val templatesUrl = classLoader.getResource(templatesPath)
-        if (templatesUrl == null) {
-            logger.warn { "Templates directory '$templatesPath' not found in resources." }
-            return emptyMap()
-        }
-
+        val templatesUrl =
+            checkNotNull(classLoader.getResource(templatesPath)) {
+                "Templates directory '$templatesPath' not found in resources."
+            }
         val templateFiles = listTemplateFiles(templatesUrl, templatesPath)
-        if (templateFiles.isEmpty()) {
-            logger.warn { "No template files found under '$templatesPath'." }
-            return emptyMap()
-        }
-
-        return templateFiles
-            .mapNotNull { fileName ->
-                val resourcePath = "$templatesPath/$fileName"
+        check(templateFiles.isNotEmpty()) { "No template files found under '$templatesPath'." }
+        return templateFiles.associate { fileName ->
+            val resourcePath = "$templatesPath/$fileName"
+            val template =
                 try {
                     val content =
-                        classLoader
-                            .getResourceAsStream(resourcePath)
-                            ?.bufferedReader()
-                            ?.use { it.readText() }
-                            ?: run {
-                                logger.warn { "Template resource '$resourcePath' not found." }
-                                return@mapNotNull null
-                            }
-                    val templateName = fileName.substringBeforeLast(".json")
-                    templateName to json.decodeFromString<PromptTemplate>(content)
+                        checkNotNull(classLoader.getResourceAsStream(resourcePath)) {
+                            "Template resource '$resourcePath' not found."
+                        }.bufferedReader().use { it.readText() }
+                    json.decodeFromString<PromptTemplate>(content)
                 } catch (e: IOException) {
-                    logger.error(e) { "Error loading template: $fileName" }
-                    null
+                    throw IllegalStateException("Cannot read prompt template '$resourcePath'.", e)
                 } catch (e: SerializationException) {
-                    logger.error(e) { "Error loading template: $fileName" }
-                    null
+                    throw IllegalArgumentException("Invalid prompt template '$resourcePath'.", e)
                 }
-            }.toMap()
+            fileName.substringBeforeLast(".json") to template
+        }
     }
 
     private fun listTemplateFiles(

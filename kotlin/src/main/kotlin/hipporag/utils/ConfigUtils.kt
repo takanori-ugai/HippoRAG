@@ -16,11 +16,15 @@ import java.io.File
 /**
  * Loads a [BaseConfig] from a JSON file at [path].
  */
-fun loadConfigFromJson(path: String): BaseConfig {
+fun loadConfigFromJson(path: String): BaseConfig = loadConfigFromJson(path, BaseConfig())
+
+internal fun loadConfigFromJson(
+    path: String,
+    config: BaseConfig,
+): BaseConfig {
     val text = File(path).readText()
     val json = jsonWithDefaults { ignoreUnknownKeys = true }
     val element = json.parseToJsonElement(text)
-    val config = BaseConfig()
     if (element is JsonObject) {
         applyConfigOverrides(config, element)
     }

@@ -33,9 +33,15 @@ internal class AzureMultiChoiceLLM(
     private val temperature = config.temperature
     private val seed = config.seed?.toLong()
     private val maxTokens = config.maxNewTokens
+    private val gptCompletionLimit = usesGptCompletionLimit(config.llmName)
     private val choices = config.numGenChoices
 
     override fun infer(messages: List<Message>): LlmResult = infer(messages, format = null)
+
+    override fun infer(
+        messages: List<Message>,
+        maxOutputTokens: Int,
+    ): LlmResult = infer(messages, format = null, maxOutputTokens = maxOutputTokens)
 
     override fun inferStructured(
         messages: List<Message>,
@@ -45,6 +51,7 @@ internal class AzureMultiChoiceLLM(
     private fun infer(
         messages: List<Message>,
         format: ResponseFormat?,
+        maxOutputTokens: Int? = null,
     ): LlmResult {
         val chatMessages =
             messages.map {
@@ -59,8 +66,9 @@ internal class AzureMultiChoiceLLM(
             ChatCompletionsOptions(chatMessages)
                 .setTemperature(temperature)
                 .setSeed(seed)
-                .setMaxTokens(maxTokens)
                 .setN(choices)
+        val limit = maxOutputTokens ?: maxTokens
+        if (gptCompletionLimit) request.setMaxCompletionTokens(limit) else request.setMaxTokens(limit)
         when (format) {
             ResponseFormat.JSON -> request.setResponseFormat(ChatCompletionsJsonResponseFormat())
             ResponseFormat.TEXT -> request.setResponseFormat(ChatCompletionsTextResponseFormat())

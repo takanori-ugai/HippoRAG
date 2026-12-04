@@ -31,6 +31,11 @@ internal class OpenAiMultiChoiceLLM(
 
     override fun infer(messages: List<Message>): LlmResult = infer(messages, format = null)
 
+    override fun infer(
+        messages: List<Message>,
+        maxOutputTokens: Int,
+    ): LlmResult = infer(messages, format = null, maxOutputTokens = maxOutputTokens)
+
     override fun inferStructured(
         messages: List<Message>,
         arrayField: String,
@@ -39,6 +44,7 @@ internal class OpenAiMultiChoiceLLM(
     private fun infer(
         messages: List<Message>,
         format: ResponseFormat?,
+        maxOutputTokens: Int? = null,
     ): LlmResult {
         val request =
             ChatCompletionRequest
@@ -46,8 +52,9 @@ internal class OpenAiMultiChoiceLLM(
                 .model(model)
                 .temperature(temperature)
                 .seed(seed)
-                .maxTokens(maxTokens)
                 .n(choices)
+        val limit = maxOutputTokens ?: maxTokens
+        if (usesGptCompletionLimit(model)) request.maxCompletionTokens(limit) else request.maxTokens(limit)
         when (format) {
             ResponseFormat.JSON -> request.responseFormat(ResponseFormatType.JSON_OBJECT)
             ResponseFormat.TEXT -> request.responseFormat(ResponseFormatType.TEXT)

@@ -23,6 +23,8 @@ fun main(args: Array<String>) {
             return@runBlocking
         }
 
+        if (runSharedMusiqueIfRequested(parsed, samples)) return@runBlocking
+
         val parallelism = parsed.parallelism ?: 4
         val semaphore = Semaphore(parallelism)
         val progress = AtomicInteger(0)
@@ -45,11 +47,7 @@ fun main(args: Array<String>) {
                                     }.filter { it.isNotBlank() }
 
                             if (docs.isEmpty()) {
-                                val gold =
-                                    buildList {
-                                        add(sample.answer)
-                                        addAll(sample.answerAliases)
-                                    }.distinct()
+                                val gold = sample.goldAnswers()
                                 val processed = progress.incrementAndGet()
                                 println("Skipping sample ${sample.id}: no non-blank passages.")
                                 if (processed % 10 == 0 || processed == samples.size) {
@@ -71,11 +69,7 @@ fun main(args: Array<String>) {
                                     ?.answer
                                     .orEmpty()
 
-                            val gold =
-                                buildList {
-                                    add(sample.answer)
-                                    addAll(sample.answerAliases)
-                                }.distinct()
+                            val gold = sample.goldAnswers()
 
                             val processed = progress.incrementAndGet()
                             println("Answer: $answer")

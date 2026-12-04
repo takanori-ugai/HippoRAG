@@ -12,6 +12,12 @@ interface BaseLLM {
      */
     fun infer(messages: List<Message>): LlmResult
 
+    /** Performs inference with a per-request output token limit. */
+    fun infer(
+        messages: List<Message>,
+        maxOutputTokens: Int,
+    ): LlmResult = infer(messages)
+
     /** Requests structured output for an extraction whose result contains [arrayField]. */
     fun inferStructured(
         messages: List<Message>,

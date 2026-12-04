@@ -2,6 +2,7 @@ package hipporag.llm
 
 import com.azure.core.exception.HttpResponseException
 import dev.langchain4j.exception.HttpException
+import dev.langchain4j.exception.NonRetriableException
 import hipporag.utils.LlmResult
 import hipporag.utils.Message
 import hipporag.utils.extractResponseArray
@@ -19,32 +20,60 @@ import java.sql.DriverManager
 import java.sql.SQLException
 import java.util.HexFormat
 import java.util.Properties
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
 
 private val logger = KotlinLogging.logger {}
-private val requestLocks = Array(64) { Any() }
+private val inFlightRequests = ConcurrentHashMap<Pair<File, String>, CompletableFuture<LlmResult>>()
 
 internal class CachedLLM(
     private val delegate: BaseLLM,
-    private val cacheFile: File,
+    cacheFile: File,
     requestSettings: Map<String, String>,
     private val maxAttempts: Int,
 ) : BaseLLM {
     private val json = jsonWithDefaults()
     private val settingsKey = json.encodeToString(MapSerializer(String.serializer(), String.serializer()), requestSettings.toSortedMap())
     private val messagesSerializer = ListSerializer(Message.serializer())
-    private val cacheReady: Boolean by lazy {
-        cacheAccess {
-            cacheFile.parentFile?.mkdirs()
-            connect().use { connection ->
-                connection.createStatement().use {
-                    it.execute("CREATE TABLE IF NOT EXISTS kotlin_responses (key TEXT PRIMARY KEY, result TEXT NOT NULL)")
-                }
-            }
-            true
-        } ?: false
+    private val cachePath = cacheFile.canonicalFile
+    private val initializationLock = Any()
+
+    @Volatile
+    private var cacheReady = false
+
+    @Volatile
+    private var initializationFailedAt: Long? = null
+
+    private fun initializeCache(): Boolean {
+        if (cacheReady || initializationCoolingDown()) return cacheReady
+        return synchronized(initializationLock) {
+            if (cacheReady || initializationCoolingDown()) return@synchronized cacheReady
+            cacheReady =
+                cacheAccess {
+                    cachePath.parentFile?.mkdirs()
+                    connect().use { connection ->
+                        connection.createStatement().use {
+                            it.execute("CREATE TABLE IF NOT EXISTS kotlin_responses (key TEXT PRIMARY KEY, result TEXT NOT NULL)")
+                        }
+                    }
+                    true
+                } ?: false
+            if (!cacheReady) initializationFailedAt = System.nanoTime()
+            cacheReady
+        }
     }
 
+    private fun initializationCoolingDown(): Boolean =
+        initializationFailedAt?.let { System.nanoTime() - it < TimeUnit.SECONDS.toNanos(1) } ?: false
+
     override fun infer(messages: List<Message>): LlmResult = inferCached(messages, arrayField = null)
+
+    override fun infer(
+        messages: List<Message>,
+        maxOutputTokens: Int,
+    ): LlmResult = inferCached(messages, arrayField = null, maxOutputTokens = maxOutputTokens)
 
     override fun inferStructured(
         messages: List<Message>,
@@ -54,29 +83,70 @@ internal class CachedLLM(
     private fun inferCached(
         messages: List<Message>,
         arrayField: String?,
+        maxOutputTokens: Int? = null,
     ): LlmResult {
-        val inputs = listOf(settingsKey, arrayField.orEmpty(), json.encodeToString(messagesSerializer, messages))
+        val inputs =
+            buildList {
+                add(settingsKey)
+                add(arrayField.orEmpty())
+                if (maxOutputTokens != null) add(maxOutputTokens.toString())
+                add(json.encodeToString(messagesSerializer, messages))
+            }
         val digest = MessageDigest.getInstance("SHA-256").digest(inputs.joinToString("\n").toByteArray())
         val key = HexFormat.of().formatHex(digest)
-        val lock = requestLocks[(digest[0].toInt() and 0xff) % requestLocks.size]
-
-        return synchronized(lock) {
-            if (cacheReady) read(key)?.let { return@synchronized it.copy(cacheHit = true) }
-            val result =
-                retryWithBackoff(maxAttempts, retryOn = ::isRetryable) {
-                    if (arrayField == null) delegate.infer(messages) else delegate.inferStructured(messages, arrayField)
-                }
-            if (cacheReady && result.response.isNotBlank()) {
-                val valid = arrayField == null || extractResponseArray(result, arrayField, json) != null
-                if (valid) write(key, result)
+        val requestKey = cachePath to key
+        val request = CompletableFuture<LlmResult>()
+        val pending = inFlightRequests.putIfAbsent(requestKey, request)
+        if (pending != null) {
+            return try {
+                pending.get()
+            } catch (e: ExecutionException) {
+                throw e.cause ?: e
             }
-            result
+        }
+
+        return try {
+            runCatching {
+                val cached = if (initializeCache()) read(key) else null
+                if (cached != null && isValidResponse(cached, arrayField)) {
+                    cached.copy(cacheHit = true)
+                } else {
+                    fetchAndCache(key, messages, arrayField, maxOutputTokens)
+                }
+            }.onSuccess(request::complete)
+                .onFailure(request::completeExceptionally)
+                .getOrThrow()
+        } finally {
+            inFlightRequests.remove(requestKey, request)
         }
     }
 
+    private fun fetchAndCache(
+        key: String,
+        messages: List<Message>,
+        arrayField: String?,
+        maxOutputTokens: Int?,
+    ): LlmResult {
+        val result =
+            retryWithBackoff(maxAttempts, retryOn = ::isRetryable) {
+                when {
+                    arrayField != null -> delegate.inferStructured(messages, arrayField)
+                    maxOutputTokens != null -> delegate.infer(messages, maxOutputTokens)
+                    else -> delegate.infer(messages)
+                }
+            }
+        if (isValidResponse(result, arrayField) && initializeCache()) write(key, result)
+        return result
+    }
+
+    private fun isValidResponse(
+        result: LlmResult,
+        arrayField: String?,
+    ): Boolean = result.response.isNotBlank() && (arrayField == null || extractResponseArray(result, arrayField, json) != null)
+
     private fun connect(): Connection {
         val properties = Properties().apply { setProperty("busy_timeout", "5000") }
-        return DriverManager.getConnection("jdbc:sqlite:${cacheFile.absolutePath}", properties)
+        return DriverManager.getConnection("jdbc:sqlite:${cachePath.path}", properties)
     }
 
     private fun read(key: String): LlmResult? =
@@ -97,7 +167,12 @@ internal class CachedLLM(
     ) {
         cacheAccess {
             connect().use { connection ->
-                connection.prepareStatement("INSERT OR IGNORE INTO kotlin_responses (key, result) VALUES (?, ?)").use { statement ->
+                val upsert =
+                    """
+                    INSERT INTO kotlin_responses (key, result) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET result = excluded.result
+                    """.trimIndent()
+                connection.prepareStatement(upsert).use { statement ->
                     statement.setString(1, key)
                     statement.setString(2, json.encodeToString(LlmResult.serializer(), result))
                     statement.executeUpdate()
@@ -123,7 +198,7 @@ private fun isRetryable(error: Exception): Boolean =
         is InterruptedException, is IllegalArgumentException -> false
         is HttpException -> isRetryableStatus(error.statusCode())
         is HttpResponseException -> error.response == null || isRetryableStatus(error.response.statusCode)
-        else -> true
+        else -> (error.cause as? HttpException)?.let { isRetryableStatus(it.statusCode()) } ?: (error !is NonRetriableException)
     }
 
 private fun isRetryableStatus(status: Int): Boolean = status == 408 || status == 409 || status == 429 || status >= 500
