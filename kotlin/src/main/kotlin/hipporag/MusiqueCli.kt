@@ -25,8 +25,9 @@ internal fun readMusiqueSamples(
     val file = resolveMusiqueFile(path, "input")
     if (file.extension.equals("json", ignoreCase = true)) {
         val samples = json.decodeFromString<List<MusiqueSample>>(file.readText())
-        samples.forEach { it.goldAnswers() }
-        return if (limit == null) samples else samples.take(limit)
+        val capped = if (limit == null) samples else samples.take(limit)
+        capped.forEach { it.goldAnswers() }
+        return capped
     }
     return file.useLines { lines ->
         val records = lines.filter { it.isNotBlank() }

@@ -93,12 +93,16 @@ class ContextGenerationTest {
     }
 
     @Test
-    fun musiqueReadersRejectMalformedAnswersDuringInputLoading() {
+    fun musiqueReadersValidateAnswersOnlyInSelectedSamples() {
         val directory = createTempDirectory(Path.of(".")).toFile()
         try {
             val invalid = """{"id":"bad","paragraphs":[],"question":"Q?","answer":null}"""
-            for ((extension, input) in mapOf("json" to "[$invalid]", "jsonl" to invalid)) {
+            val valid = """{"id":"good","paragraphs":[],"question":"Q?","answer":"A"}"""
+            for ((extension, input) in mapOf("json" to "[$valid,$invalid]", "jsonl" to "$valid\n$invalid")) {
                 val file = directory.resolve("sample.$extension").apply { writeText(input) }
+                assertEquals(listOf("A"), readMusiqueSamples(file.path, limit = 1).single().goldAnswers())
+                val limitedError = assertFailsWith<IllegalArgumentException> { readMusiqueSamples(file.path, limit = 2) }
+                assertContains(limitedError.message.orEmpty(), "sample bad")
                 val error = assertFailsWith<IllegalArgumentException> { readMusiqueSamples(file.path, limit = null) }
                 assertContains(error.message.orEmpty(), "sample bad")
             }
