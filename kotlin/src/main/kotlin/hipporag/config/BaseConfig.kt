@@ -24,8 +24,8 @@ package hipporag.config
  * @property numGenChoices number of generation choices.
  * @property seed optional random seed.
  * @property temperature sampling temperature.
- * @property maxRetryAttempts retry attempts for LLM calls.
- * @property responseFormat optional response format override.
+ * @property maxRetryAttempts maximum attempts per LLM request, including the initial call.
+ * @property responseFormat optional response format for structured OpenIE requests.
  * @property openieMode OpenIE mode ("online", "offline", or "transformers-offline").
  * @property informationExtractionModelName information extraction model name.
  * @property skipGraph whether to skip graph construction.

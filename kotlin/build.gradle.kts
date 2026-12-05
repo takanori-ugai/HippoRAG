@@ -1,3 +1,5 @@
+import io.gitlab.arturbosch.detekt.Detekt
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jlleitschuh.gradle.ktlint.reporter.ReporterType
 import java.io.File
 
@@ -8,6 +10,16 @@ plugins {
     kotlin("plugin.serialization") version "2.4.21"
     id("org.jlleitschuh.gradle.ktlint") version "14.2.0"
     id("io.gitlab.arturbosch.detekt") version "1.23.8"
+    id("com.github.jk1.dependency-license-report") version "3.1.6"
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+}
+
+kotlin {
+    compilerOptions.jvmTarget.set(JvmTarget.JVM_21)
 }
 
 detekt {
@@ -38,7 +50,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     implementation("io.github.oshai:kotlin-logging-jvm:8.0.7")
-    implementation("com.github.haifengl:smile-core:4.4.2")
+    implementation("com.github.haifengl:smile-base:4.4.2")
+    runtimeOnly("org.xerial:sqlite-jdbc:3.51.3.0")
 
     // LangChain4j dependencies
     implementation("dev.langchain4j:langchain4j:1.24.1")
@@ -52,6 +65,10 @@ dependencies {
 }
 
 tasks {
+    withType<Detekt>().configureEach {
+        jvmTarget = JvmTarget.JVM_21.target
+    }
+
     withType<Test> {
         jvmArgs("-XX:+EnableDynamicAgentLoading")
         testLogging {

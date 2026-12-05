@@ -2,7 +2,10 @@ package hipporag.utils
 
 import hipporag.config.BaseConfig
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
@@ -13,16 +16,18 @@ import java.io.File
 /**
  * Loads a [BaseConfig] from a JSON file at [path].
  */
-fun loadConfigFromJson(path: String): BaseConfig {
-    val text = File(path).readText()
-    val json = jsonWithDefaults { ignoreUnknownKeys = true }
-    val element = json.parseToJsonElement(text)
-    val config = BaseConfig()
-    if (element is JsonObject) {
-        applyConfigOverrides(config, element)
-    }
+fun loadConfigFromJson(path: String): BaseConfig = loadConfigFromJson(path, BaseConfig())
+
+internal fun loadConfigFromJson(
+    path: String,
+    config: BaseConfig,
+): BaseConfig {
+    readConfigOverrides(path)?.let { applyConfigOverrides(config, it) }
     return config
 }
+
+internal fun readConfigOverrides(path: String): JsonObject? =
+    jsonWithDefaults { ignoreUnknownKeys = true }.parseToJsonElement(File(path).readText()) as? JsonObject
 
 /**
  * Applies JSON override values to an existing [config].
@@ -59,6 +64,7 @@ fun applyConfigOverrides(
             "max_new_tokens" to "maxNewTokens",
             "num_gen_choices" to "numGenChoices",
             "max_retry_attempts" to "maxRetryAttempts",
+            "response_format" to "responseFormat",
             "openie_mode" to "openieMode",
             "information_extraction_model_name" to "informationExtractionModelName",
             "force_index_from_scratch" to "forceIndexFromScratch",
@@ -109,11 +115,12 @@ fun applyConfigOverrides(
             "azureEmbeddingDeploymentName" -> str(entry.key)?.let { config.azureEmbeddingDeploymentName = it }
             "ollamaEmbeddingModelName" -> str(entry.key)?.let { config.ollamaEmbeddingModelName = it }
             "rerankDspyFilePath" -> str(entry.key)?.let { config.rerankDspyFilePath = it }
-            "maxNewTokens" -> int(entry.key)?.let { config.maxNewTokens = it }
+            "maxNewTokens" -> config.maxNewTokens = if (entry.value == JsonNull) null else int(entry.key) ?: config.maxNewTokens
             "numGenChoices" -> int(entry.key)?.let { config.numGenChoices = it }
-            "seed" -> int(entry.key)?.let { config.seed = it }
+            "seed" -> config.seed = if (entry.value == JsonNull) null else int(entry.key) ?: config.seed
             "temperature" -> double(entry.key)?.let { config.temperature = it }
             "maxRetryAttempts" -> int(entry.key)?.let { config.maxRetryAttempts = it }
+            "responseFormat" -> config.responseFormat = parseResponseFormat(entry.value)
             "openieMode" -> str(entry.key)?.let { config.openieMode = it }
             "informationExtractionModelName" -> str(entry.key)?.let { config.informationExtractionModelName = it }
             "skipGraph" -> bool(entry.key)?.let { config.skipGraph = it }
@@ -146,4 +153,12 @@ fun applyConfigOverrides(
     }
 
     return config
+}
+
+private fun parseResponseFormat(value: JsonElement): Map<String, String>? {
+    if (value == JsonNull) return null
+    val format = value as? JsonObject ?: error("responseFormat must be an object or null")
+    return format.mapValues { (_, item) ->
+        (item as? JsonPrimitive)?.takeIf { it.isString }?.content ?: error("responseFormat values must be strings")
+    }
 }

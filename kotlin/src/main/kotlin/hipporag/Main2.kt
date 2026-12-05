@@ -15,6 +15,8 @@ fun main(args: Array<String>) {
         return
     }
 
+    if (runSharedMusiqueIfRequested(parsed, samples)) return
+
     val predictions = mutableListOf<String>()
     val goldAnswers = mutableListOf<List<String>>()
 
@@ -35,11 +37,7 @@ fun main(args: Array<String>) {
         if (docs.isEmpty()) {
             println("Skipping sample ${sample.id}: no non-blank passages.")
             predictions.add("")
-            val gold =
-                buildList {
-                    add(sample.answer)
-                    addAll(sample.answerAliases)
-                }.distinct()
+            val gold = sample.goldAnswers()
             goldAnswers.add(gold)
             return@forEachIndexed
         }
@@ -58,11 +56,7 @@ fun main(args: Array<String>) {
                 .orEmpty()
         predictions.add(answer)
 
-        val gold =
-            buildList {
-                add(sample.answer)
-                addAll(sample.answerAliases)
-            }.distinct()
+        val gold = sample.goldAnswers()
         goldAnswers.add(gold)
         println("Answer: $answer")
         println("Gold: $gold")

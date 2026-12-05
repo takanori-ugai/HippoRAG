@@ -165,5 +165,6 @@ fun parseTripleString(value: String): List<String> {
             .removeSuffix(")")
             .removePrefix("[")
             .removeSuffix("]")
-    return cleaned.split(",").map { it.trim().trim('\'', '"') }.filter { it.isNotEmpty() }
+    if (cleaned.isEmpty()) return emptyList()
+    return cleaned.split(",").map { it.trim().trim('\'', '"') }
 }
