@@ -4,7 +4,10 @@ import hipporag.utils.jsonWithDefaults
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.serialization.Contextual
 import kotlinx.serialization.Serializable
+import smile.math.matrix.IMatrix
+import smile.math.matrix.SparseMatrix
 import java.io.File
+import kotlin.math.abs
 
 /**
  * Lightweight in-memory graph with serialization support.
@@ -19,6 +22,24 @@ class SimpleGraph(
     private val vertices = mutableListOf<MutableMap<String, Any>>()
     private val edges = mutableListOf<Edge>()
     private val nameToIndex = mutableMapOf<String, Int>()
+
+    internal var hasLegacyEdges: Boolean = false
+        private set
+
+    internal fun clearLegacyEdges() {
+        check(hasLegacyEdges)
+        edges.clear()
+        hasLegacyEdges = false
+    }
+
+    internal fun replaceSynonymyEdges(weights: Map<Pair<String, String>, Double>) {
+        val synonyms =
+            weights.map { (pair, weight) ->
+                Edge(nameToIndex.getValue(pair.first), nameToIndex.getValue(pair.second), weight, synonym = true)
+            }
+        edges.removeAll { it.synonym }
+        edges.addAll(synonyms)
+    }
 
     /** Returns the number of vertices. */
     fun vcount(): Int = vertices.size
@@ -98,7 +119,7 @@ class SimpleGraph(
                 } else if (sourceName in removeSet || targetName in removeSet) {
                     null
                 } else {
-                    Triple(sourceName, targetName, edge.weight)
+                    Triple(sourceName, targetName, edge)
                 }
             }
 
@@ -112,73 +133,133 @@ class SimpleGraph(
             }
         }
 
-        for ((sourceName, targetName, weight) in survivingEdges) {
+        for ((sourceName, targetName, edge) in survivingEdges) {
             val sourceIdx = nameToIndex[sourceName]
             val targetIdx = nameToIndex[targetName]
             if (sourceIdx != null && targetIdx != null) {
-                edges.add(Edge(sourceIdx, targetIdx, weight))
+                edges.add(edge.copy(source = sourceIdx, target = targetIdx))
             }
         }
+    }
+
+    /** Returns the indexed passages that link to each indexed entity. */
+    internal fun entityPassages(
+        passageIds: Set<String>,
+        entityIds: Set<String>,
+    ): Map<String, Set<String>> {
+        val passageByIndex = passageIds.mapNotNull { id -> nameToIndex[id]?.let { it to id } }.toMap()
+        val entityByIndex = entityIds.mapNotNull { id -> nameToIndex[id]?.let { it to id } }.toMap()
+        val passages = mutableMapOf<String, MutableSet<String>>()
+        for (edge in edges) {
+            val passage = passageByIndex[edge.source] ?: continue
+            val entity = entityByIndex[edge.target] ?: continue
+            passages.getOrPut(entity) { mutableSetOf() }.add(passage)
+        }
+        return passages
     }
 
     /**
      * Computes personalized PageRank scores for all vertices.
      *
      * @param reset per-vertex reset probabilities (unnormalized).
-     * @param damping damping factor.
+     * @param damping damping factor in [0, 1).
+     * @param directed whether to follow edge direction during this calculation.
      */
     fun personalizedPageRank(
         reset: DoubleArray,
         damping: Double,
+        directed: Boolean = this.directed,
     ): DoubleArray {
         val n = vertices.size
         if (n == 0) return DoubleArray(0)
         require(reset.size == n) { "reset size (${reset.size}) must match vertex count ($n)" }
+        require(reset.all { it.isFinite() && it >= 0.0 }) { "PageRank reset weights must be finite and nonnegative" }
+        require(damping >= 0.0 && damping < 1.0) { "PageRank damping must be in [0, 1)" }
 
-        val resetSum = reset.sum()
-        val resetProb = if (resetSum > 0) reset.map { it / resetSum }.toDoubleArray() else DoubleArray(n) { 1.0 / n }
+        val largest = reset.max()
+        val resetProb =
+            if (largest == 0.0) {
+                DoubleArray(n) { 1.0 / n }
+            } else {
+                val scaledSum = reset.sumOf { it / largest }
+                DoubleArray(n) { (reset[it] / largest) / scaledSum }
+            }
+        if (damping == 0.0 || edges.isEmpty()) return resetProb
 
-        val adjacency = Array(n) { mutableListOf<Pair<Int, Double>>() }
+        // With dangling mass redistributed to the reset distribution, normalizing the solution
+        // to (I - damping * P) y = resetProb gives PageRank. P has zero columns for sinks.
+        val system = pageRankSystem(damping, directed)
+        val solution = DoubleArray(n)
+        val tolerance = 1e-13
+        val maxIterations = 5_000
+        // Smile BiCG keeps iterating after a non-finite residual. Bound this first attempt.
+        system.solve(resetProb, solution, system.Jacobi(), tolerance, 1, 100)
+        if (!satisfiesPageRankSystem(system, resetProb, solution)) {
+            // BiCG can break down on a nonsymmetric system. Apply A^T A implicitly to keep it sparse.
+            val transposeReset = system.tv(resetProb)
+            val identity = IMatrix.Preconditioner { source, destination -> source.copyInto(destination) }
+            solution.fill(0.0)
+            system.square().solve(transposeReset, solution, identity, tolerance, 1, maxIterations)
+            check(satisfiesPageRankSystem(system, resetProb, solution)) {
+                "Smile PageRank solve did not converge (vertices=$n, damping=$damping)"
+            }
+        }
+
+        for (i in solution.indices) solution[i] = solution[i].coerceAtLeast(0.0)
+        val sum = solution.sum()
+        check(sum.isFinite() && sum > 0.0) { "Smile PageRank solve returned invalid scores" }
+        return DoubleArray(n) { solution[it] / sum }
+    }
+
+    private fun pageRankSystem(
+        damping: Double,
+        directed: Boolean,
+    ): SparseMatrix {
+        val n = vertices.size
+        val transitions = Array(n) { sortedMapOf<Int, Double>() }
         for (edge in edges) {
-            adjacency[edge.source].add(edge.target to edge.weight)
-            if (!directed) {
-                adjacency[edge.target].add(edge.source to edge.weight)
+            val weight = edge.weight
+            require(weight.isFinite() && weight >= 0.0) {
+                "Invalid PageRank edge weight $weight at edge ${edge.source} -> ${edge.target}. " +
+                    "Rebuild the graph by running indexing again with the indexed corpus."
             }
+            if (weight == 0.0) continue
+            transitions[edge.source].merge(edge.target, weight, Double::plus)
+            if (!directed) transitions[edge.target].merge(edge.source, weight, Double::plus)
         }
 
-        val outWeight = DoubleArray(n)
-        for (i in 0 until n) {
-            outWeight[i] = adjacency[i].sumOf { it.second }
+        var nonzeros = 0
+        val columnPointers = IntArray(n + 1)
+        for ((source, column) in transitions.withIndex()) {
+            val outWeight = column.values.sum()
+            require(outWeight.isFinite()) { "PageRank outgoing edge weight overflow at vertex $source" }
+            column.replaceAll { _, weight -> -damping * (weight / outWeight) }
+            column.merge(source, 1.0, Double::plus)
+            nonzeros += column.size
+            columnPointers[source + 1] = nonzeros
         }
 
-        var scores = DoubleArray(n) { 1.0 / n }
-        val maxIter = 100
-        val tol = 1e-6
-
-        repeat(maxIter) {
-            var danglingMass = 0.0
-            for (i in 0 until n) {
-                if (outWeight[i] == 0.0) danglingMass += scores[i]
+        val rows = IntArray(nonzeros)
+        val values = DoubleArray(nonzeros)
+        var offset = 0
+        for (column in transitions) {
+            for ((row, value) in column) {
+                rows[offset] = row
+                values[offset] = value
+                offset++
             }
-            val next =
-                DoubleArray(n) {
-                    (1.0 - damping) * resetProb[it] + damping * danglingMass * resetProb[it]
-                }
-            for (i in 0 until n) {
-                val weightSum = outWeight[i]
-                if (weightSum == 0.0) continue
-                val contribution = damping * scores[i] / weightSum
-                for ((j, w) in adjacency[i]) {
-                    next[j] += contribution * w
-                }
-            }
-
-            val delta = next.zip(scores).sumOf { (a, b) -> kotlin.math.abs(a - b) }
-            scores = next
-            if (delta < tol) return scores
         }
+        return SparseMatrix(n, n, values, rows, columnPointers)
+    }
 
-        return scores
+    private fun satisfiesPageRankSystem(
+        system: IMatrix,
+        reset: DoubleArray,
+        solution: DoubleArray,
+    ): Boolean {
+        if (solution.any { !it.isFinite() || it < -1e-10 }) return false
+        val product = system.mv(solution)
+        return reset.indices.sumOf { abs(product[it] - reset[it]) } <= 1e-10
     }
 
     /**
@@ -189,7 +270,8 @@ class SimpleGraph(
             GraphData(
                 directed = directed,
                 vertices = vertices.map { it.toMap() },
-                edges = edges.map { EdgeData(it.source, it.target, it.weight) },
+                edges = edges.map { EdgeData(it.source, it.target, it.weight, it.synonym) },
+                separatesSynonymEdges = !hasLegacyEdges,
             )
         val json = jsonWithDefaults { prettyPrint = false }
         file.writeText(json.encodeToString(GraphData.serializer(), data))
@@ -203,7 +285,7 @@ class SimpleGraph(
             val json = jsonWithDefaults { ignoreUnknownKeys = true }
             val data = json.decodeFromString(GraphData.serializer(), file.readText())
             val graph = SimpleGraph(data.directed)
-            val attributes = mutableMapOf<String, MutableList<Any>>()
+            graph.hasLegacyEdges = !data.separatesSynonymEdges
             if (data.vertices.isNotEmpty()) {
                 for (vertex in data.vertices) {
                     val attr = vertex.toMutableMap()
@@ -223,7 +305,7 @@ class SimpleGraph(
                     if (edge.source in 0 until graph.vertices.size &&
                         edge.target in 0 until graph.vertices.size
                     ) {
-                        graph.edges.add(Edge(edge.source, edge.target, edge.weight))
+                        graph.edges.add(Edge(edge.source, edge.target, edge.weight, edge.synonym))
                     }
                 }
             }
@@ -235,6 +317,7 @@ class SimpleGraph(
         val source: Int,
         val target: Int,
         val weight: Double,
+        val synonym: Boolean = false,
     )
 }
 
@@ -250,6 +333,7 @@ data class GraphData(
     val directed: Boolean,
     val vertices: List<Map<String, @Contextual Any>>,
     val edges: List<EdgeData>,
+    val separatesSynonymEdges: Boolean = false,
 )
 
 /**
@@ -264,4 +348,5 @@ data class EdgeData(
     val source: Int,
     val target: Int,
     val weight: Double,
+    val synonym: Boolean = false,
 )

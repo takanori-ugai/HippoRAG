@@ -33,16 +33,14 @@ class StandardRag(
 
     /**
      * Indexes documents for DPR-only retrieval.
-     * Note: this delegates to [HippoRag.index], which runs OpenIE + graph construction even though DPR-only
-     * retrieval does not use the graph. This keeps the index compatible with graph-based retrieval if needed.
      */
     fun index(docs: List<String>) {
-        hippoRag.index(docs)
+        hippoRag.indexPassages(docs)
     }
 
     /** Deletes documents from the underlying index. */
     fun delete(docsToDelete: List<String>) {
-        hippoRag.delete(docsToDelete)
+        hippoRag.deletePassages(docsToDelete)
     }
 
     /**

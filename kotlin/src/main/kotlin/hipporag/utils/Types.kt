@@ -158,14 +158,14 @@ data class OpenieResults(
 /**
  * Serialized OpenIE document record.
  *
- * @property idx chunk identifier.
+ * @property idx cached chunk identifier, recomputed from the passage when loading an OpenIE cache.
  * @property passage original passage text.
  * @property extractedEntities extracted entity strings.
  * @property extractedTriples extracted triples.
  */
 @Serializable
 data class OpenieDoc(
-    val idx: String,
+    val idx: String = "",
     val passage: String,
     @SerialName("extracted_entities") val extractedEntities: List<String>,
     @SerialName("extracted_triples") val extractedTriples: List<List<String>>,

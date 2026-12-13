@@ -9,7 +9,13 @@ import hipporag.utils.normalizeVector
  */
 class LangChainEmbeddingModel(
     private val model: EmbeddingModel,
+    private val batchSize: Int = 16,
+    private val includeInstruction: Boolean = true,
 ) : BaseEmbeddingModel {
+    init {
+        require(batchSize > 0) { "Embedding batch size must be positive" }
+    }
+
     /**
      * Encodes [texts] using the underlying LangChain4j model.
      */
@@ -18,19 +24,23 @@ class LangChainEmbeddingModel(
         instruction: String?,
         norm: Boolean,
     ): Array<DoubleArray> {
-        if (texts.isEmpty()) return emptyArray()
-        val segments =
-            texts.map { text ->
-                val prefixed = if (instruction != null) "$instruction $text" else text
-                TextSegment.from(prefixed)
+        val vectors = ArrayList<DoubleArray>(texts.size)
+        for (batch in texts.chunked(batchSize)) {
+            val segments =
+                batch.map { text ->
+                    val input = if (includeInstruction && instruction != null) "$instruction $text" else text
+                    TextSegment.from(input)
+                }
+            val embeddings = model.embedAll(segments).content()
+            check(embeddings.size == batch.size) {
+                "Embedding model returned ${embeddings.size} embeddings for ${batch.size} texts"
             }
-        val result = model.embedAll(segments)
-        val embeddings =
-            result.content().map { embedding ->
+            for (embedding in embeddings) {
                 val vector = embedding.vector()
                 val asDouble = DoubleArray(vector.size) { idx -> vector[idx].toDouble() }
-                if (norm) normalizeVector(asDouble) else asDouble
+                vectors.add(if (norm) normalizeVector(asDouble) else asDouble)
             }
-        return embeddings.toTypedArray()
+        }
+        return vectors.toTypedArray()
     }
 }

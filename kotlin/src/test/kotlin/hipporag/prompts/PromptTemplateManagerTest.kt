@@ -1,6 +1,8 @@
 package hipporag.prompts
 
 import hipporag.utils.Message
+import java.net.URLClassLoader
+import kotlin.io.path.createTempDirectory
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -83,7 +85,7 @@ class PromptTemplateManagerTest {
 
         val templates = manager.listTemplateNames()
         if ("ner" in templates) {
-            val messages = manager.render("ner", promptUser = "Test")
+            val messages = manager.render("ner", variables = mapOf("passage" to "Test"))
             val roles = messages.map { it.role }.toSet()
             assertTrue(roles.any { it == "sys" || it == "usr" || it == "asst" })
         }
@@ -147,7 +149,7 @@ class PromptTemplateManagerTest {
                 roleMapping = mapOf("system" to "system", "user" to "user", "assistant" to "assistant"),
             )
 
-        val messages = manager.render("ner", promptUser = "Test passage")
+        val messages = manager.render("ner", variables = mapOf("passage" to "Test passage"))
         assertTrue(messages.size >= 2, "NER template should have at least system and user messages")
         assertTrue(messages.any { it.role == "system" })
         assertTrue(messages.any { it.role == "user" })
@@ -188,9 +190,42 @@ class PromptTemplateManagerTest {
                 roleMapping = mapOf("system" to "system", "user" to "user", "assistant" to "assistant"),
             )
 
-        val messages = manager.render("ner", variables = emptyMap())
-        assertTrue(messages.isNotEmpty())
-        assertTrue(messages.any { it.content.contains("\${passage}") })
+        assertFailsWith<IllegalArgumentException> {
+            manager.render("ner", variables = emptyMap())
+        }
+    }
+
+    @Test
+    fun malformedDatasetTemplateFailsCatalogLoading() {
+        val directory = createTempDirectory().toFile()
+        try {
+            val templates = directory.resolve("prompts/templates").apply { mkdirs() }
+            templates.resolve("rag_qa_musique.json").writeText("""{"type":"text","template":"Fallback"}""")
+            templates.resolve("rag_qa_custom.json").writeText("""{"type":"chat","messages":[}""")
+            URLClassLoader(arrayOf(directory.toURI().toURL()), null).use { classLoader ->
+                val error = assertFailsWith<IllegalArgumentException> { PromptTemplates.loadTemplates(classLoader) }
+                assertTrue(error.message.orEmpty().contains("rag_qa_custom.json"))
+            }
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun substitutionMatchesPythonTemplateSyntax() {
+        val template = "\$name \${name} \$\$"
+        assertEquals("Ada Ada \$", substitutePrompt(template, mapOf("name" to "Ada")))
+        assertEquals("\$untouched", substitutePrompt("\$name", mapOf("name" to "\$untouched")))
+        assertFailsWith<IllegalArgumentException> { substitutePrompt("invalid \$5", emptyMap()) }
+    }
+
+    @Test
+    fun defaultMusiqueTemplateUsesTheOriginalContext() {
+        val manager = PromptTemplateManager(roleMapping = emptyMap())
+        val prompt = "Wikipedia Title: Example\nText.\n\nQuestion: Which?\nThought: "
+        val messages = manager.render("rag_qa_musique", promptUser = prompt)
+        assertEquals(Message("user", prompt), messages.last())
+        assertTrue(messages[1].content.contains("Budget \$94 million"))
     }
 
     @Test

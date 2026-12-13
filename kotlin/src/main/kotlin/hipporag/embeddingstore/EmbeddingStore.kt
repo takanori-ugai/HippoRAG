@@ -4,6 +4,7 @@ import hipporag.embeddingmodel.BaseEmbeddingModel
 import hipporag.utils.EmbeddingRow
 import hipporag.utils.computeMdHashId
 import hipporag.utils.jsonWithDefaults
+import hipporag.utils.normalizeVector
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.serialization.Serializable
 import java.io.File
@@ -12,6 +13,7 @@ import java.io.File
  * Simple JSON-backed embedding store keyed by hashed text IDs.
  *
  * @param embeddingModel model used to compute embeddings (required for inserts).
+ * @param normalizeEmbeddings whether to expose stored vectors with L2 normalization.
  * @param dbDirectory directory where the store file is persisted.
  * @param namespace prefix used to generate hash IDs.
  */
@@ -19,6 +21,7 @@ class EmbeddingStore(
     private val embeddingModel: BaseEmbeddingModel?,
     private val dbDirectory: String,
     private val namespace: String,
+    private val normalizeEmbeddings: Boolean = false,
 ) {
     private val logger = KotlinLogging.logger {}
 
@@ -125,18 +128,13 @@ class EmbeddingStore(
     /** Returns the embedding vector for [hashId]. */
     fun getEmbedding(hashId: String): DoubleArray {
         val idx = hashIdToIdx.getValue(hashId)
-        return embeddings[idx]
+        // Keep raw vectors on disk so existing indexes support either normalization setting.
+        val embedding = embeddings[idx]
+        return if (normalizeEmbeddings) normalizeVector(embedding) else embedding
     }
 
     /** Returns embedding vectors for the provided [hashIds]. */
-    fun getEmbeddings(hashIds: List<String>): Array<DoubleArray> {
-        if (hashIds.isEmpty()) return emptyArray()
-        return hashIds
-            .map { id ->
-                val idx = hashIdToIdx.getValue(id)
-                embeddings[idx]
-            }.toTypedArray()
-    }
+    fun getEmbeddings(hashIds: List<String>): Array<DoubleArray> = hashIds.map(::getEmbedding).toTypedArray()
 
     /**
      * Deletes embeddings by [hashIds] and persists the updated store.
