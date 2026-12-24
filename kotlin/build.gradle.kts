@@ -38,7 +38,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     implementation("io.github.oshai:kotlin-logging-jvm:8.0.7")
-    implementation("com.github.haifengl:smile-core:4.4.2")
+    implementation("com.github.haifengl:smile-core:7.4.0")
 
     // LangChain4j dependencies
     implementation("dev.langchain4j:langchain4j:1.25.0")
